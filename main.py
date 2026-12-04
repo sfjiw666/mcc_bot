@@ -88,10 +88,96 @@ class MCBotPlugin(Star):
         self.bridge.on_event(self._on_bridge_event)
         self._sse_queues: set[asyncio.Queue] = set()
         self._started = False
+        self._manual_stop = False
+        self._ws_down_count = 0
+        self._watchdog_task: asyncio.Task | None = None
         # 微软正版设备码状态: idle -> pending(展示设备码) -> ok(已缓存令牌)
         self.msa: dict = {"state": "idle", "url": None, "code": None, "updated_at": None}
         self._register_web_apis()
         self._wire_process_mgr(self.process_mgr)
+        self._start_watchdog()
+
+    def _start_watchdog(self) -> None:
+        """看门狗：WebUI 保存配置会重载插件（on_astrbot_loaded 不会再次触发），
+        由看门狗在重载后自动恢复 MCC 桥接/进程。"""
+        if self._watchdog_task is not None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return  # 无事件循环时退化为惰性启动（首次使用时拉起）
+        self._watchdog_task = loop.create_task(self._watchdog_loop())
+
+    async def _watchdog_loop(self) -> None:
+        await asyncio.sleep(5)
+        while True:
+            try:
+                if not self._started:
+                    await self._ensure_started()
+                elif self.process_mgr.is_configured():
+                    auto = bool(self.config.get("manage_mcc_process")) or bool(
+                        self.config.get("auto_setup_mcc", True)
+                    )
+                    if (
+                        auto
+                        and not self._manual_stop
+                        and not self.process_mgr.is_running()
+                    ):
+                        logger.warning("检测到 MCC 进程退出，自动重启")
+                        await self.process_mgr.start()
+                        asyncio.create_task(self._kick_bridge_after_mcc_start())
+                    elif self.process_mgr.is_running() and self._account_config_changed():
+                        logger.warning("检测到登录方式/账号名变更，重写账号配置并重启 MCC")
+                        self._make_setup().write_account_config()
+                        await self.process_mgr.restart()
+                        asyncio.create_task(self._kick_bridge_after_mcc_start())
+                        if bool(self.config.get("auto_connect")):
+                            server = str(self.config.get("mc_server_address") or "").strip()
+                            if server:
+                                asyncio.create_task(self._auto_connect_when_ready(server))
+                    elif not self.bridge.ws_connected:
+                        self._ws_down_count += 1
+                        if self._ws_down_count >= 2:
+                            self._ws_down_count = 0
+                            await self.bridge.reconnect_now()
+                    else:
+                        self._ws_down_count = 0
+            except Exception as exc:  # noqa: BLE001 - 看门狗自身必须存活
+                logger.debug(f"watchdog tick error: {type(exc).__name__}: {exc}")
+            await asyncio.sleep(15)
+
+    def _account_config_changed(self) -> bool:
+        """比较 accounts.toml 与插件配置的登录方式/角色名是否一致。"""
+        acc_file = Path(self.process_mgr.config_dir) / "accounts.toml"
+        try:
+            text = acc_file.read_text(encoding="utf-8")
+        except OSError:
+            return False
+        want_kind = "microsoft" if str(self.config.get("account_kind") or "offline") == "microsoft" else "offline"
+        want_user = str(self.config.get("mc_username") or "AstrBot")
+        kind = re.search(r'^Kind\s*=\s*"([^"]+)"', text, re.M)
+        login = re.search(r'^Login\s*=\s*"([^"]+)"', text, re.M)
+        cur_kind = kind.group(1) if kind else ""
+        cur_user = login.group(1) if login else ""
+        return cur_kind != want_kind or cur_user != want_user
+
+    def _make_setup(self) -> MCCAutoSetup:
+        try:
+            from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
+
+            base = Path(get_astrbot_plugin_data_path())
+        except Exception:
+            base = Path("data")
+        configured_dir = str(self.config.get("mcc_data_dir") or "").strip()
+        data_dir = Path(configured_dir) if configured_dir else base / (getattr(self, "name", None) or PLUGIN_NAME)
+        return MCCAutoSetup(
+            logger=logger,
+            data_dir=data_dir,
+            username=str(self.config.get("mc_username") or "AstrBot"),
+            download_url=str(self.config.get("mcc_download_url") or ""),
+            bundled_bridge_dir=Path(__file__).parent / "mcc_remote_bridge",
+            account_kind=str(self.config.get("account_kind") or "offline"),
+        )
 
     def _wire_process_mgr(self, mgr: MCCProcessManager) -> None:
         """挂接 MCC 控制台行回调（process_mgr 可能在自动安装后被替换）。"""
@@ -155,6 +241,7 @@ class MCBotPlugin(Star):
             return
         result = await self.process_mgr.start()
         if result.get("ok"):
+            self._manual_stop = False
             logger.info(f"MCC 进程已由插件启动 (pid {result.get('pid')})")
             asyncio.create_task(self._kick_bridge_after_mcc_start())
         else:
@@ -172,23 +259,7 @@ class MCBotPlugin(Star):
                 continue
 
     async def _auto_setup_and_start(self) -> None:
-        try:
-            from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
-
-            base = Path(get_astrbot_plugin_data_path())
-        except Exception:
-            base = Path("data")
-        configured_dir = str(self.config.get("mcc_data_dir") or "").strip()
-        data_dir = Path(configured_dir) if configured_dir else base / (getattr(self, "name", None) or PLUGIN_NAME)
-
-        setup = MCCAutoSetup(
-            logger=logger,
-            data_dir=data_dir,
-            username=str(self.config.get("mc_username") or "AstrBot"),
-            download_url=str(self.config.get("mcc_download_url") or ""),
-            bundled_bridge_dir=Path(__file__).parent / "mcc_remote_bridge",
-            account_kind=str(self.config.get("account_kind") or "offline"),
-        )
+        setup = self._make_setup()
         try:
             await setup.download_release()
             paths = await setup.ensure_ready()
@@ -305,6 +376,9 @@ class MCBotPlugin(Star):
 
     async def terminate(self):
         self._started = False
+        if self._watchdog_task is not None:
+            self._watchdog_task.cancel()
+            self._watchdog_task = None
         await self.bridge.stop()
         # The MCC child process is intentionally left running: AstrBot may just be
         # reloading this plugin, and an idle MCC keeps its session for the next load.
@@ -622,6 +696,7 @@ class MCBotPlugin(Star):
     @mc.command("stop")
     async def mc_stop(self, event: AstrMessageEvent):
         """停止 MCC 进程（需在配置里开启托管）"""
+        self._manual_stop = True
         result = await self.process_mgr.stop()
         if result.get("ok"):
             yield event.plain_result("✅ MCC 已停止")
@@ -890,9 +965,12 @@ class MCBotPlugin(Star):
         if action == "start":
             result = await self.process_mgr.start()
         elif action == "stop":
+            self._manual_stop = True
             result = await self.process_mgr.stop()
         elif action == "restart":
             result = await self.process_mgr.restart()
+            if result.get("ok"):
+                self._manual_stop = False
         else:
             return error_response("action must be start|stop|restart", status_code=400)
         return json_response(result)
@@ -928,22 +1006,7 @@ class MCBotPlugin(Star):
         self.config.save_config()
 
         # 重新生成 accounts.toml 并重启 MCC 以应用新登录方式。
-        try:
-            from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
-
-            base = Path(get_astrbot_plugin_data_path())
-        except Exception:
-            base = Path("data")
-        configured_dir = str(self.config.get("mcc_data_dir") or "").strip()
-        data_dir = Path(configured_dir) if configured_dir else base / (getattr(self, "name", None) or PLUGIN_NAME)
-        setup = MCCAutoSetup(
-            logger=logger,
-            data_dir=data_dir,
-            username=username,
-            download_url=str(self.config.get("mcc_download_url") or ""),
-            bundled_bridge_dir=Path(__file__).parent / "mcc_remote_bridge",
-            account_kind=kind,
-        )
+        setup = self._make_setup()
         setup.write_account_config()
         self.msa = {"state": "idle", "url": None, "code": None, "updated_at": None}
 
