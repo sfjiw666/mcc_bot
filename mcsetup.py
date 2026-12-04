@@ -30,6 +30,11 @@ RELEASE_BASE = (
     "https://github.com/MCCTeam/Minecraft-Console-Client/releases/download/"
     "v2.0.0-early-access.13"
 )
+# 随本插件发行、长期维护的 MCC 运行时附件（与本插件同一仓库的 Release，
+# 安装插件能通的网络环境下载它们同样可达）。
+BUNDLED_RUNTIME_BASE = (
+    "https://github.com/sfjiw666/mcc_bot/releases/download/mcc-runtime"
+)
 BRIDGE_PLUGIN_ID = "mcc-remote-bridge"
 
 
@@ -61,6 +66,7 @@ class MCCAutoSetup:
         self.username = (username or "AstrBot").strip() or "AstrBot"
         self.download_url = (download_url or "").strip()
         self.bundled_bridge_dir = Path(bundled_bridge_dir) if bundled_bridge_dir else None
+        self._exe: Path | None = None
 
         self.mcc_dir = self.root / "Mcc"
         self.config_dir = self.root / "configurations"
@@ -75,12 +81,28 @@ class MCCAutoSetup:
         return await loop.run_in_executor(None, self._ensure_ready_sync)
 
     def exe_path(self) -> Path:
+        if self._exe is not None and self._exe.exists():
+            return self._exe
+        found = self._locate_exe()
+        if found is not None:
+            self._exe = found
+            return found
+        # 兜底：保持旧签名语义，让上层错误信息可读。
         if sys.platform.startswith("win"):
             return self.mcc_dir / "Mcc.Cli.exe"
-        candidate = self.mcc_dir / "Mcc.Cli"
-        if candidate.exists():
-            return candidate
-        return self.mcc_dir / "Mcc.Cli.exe"
+        return self.mcc_dir / "Mcc.Cli"
+
+    def _locate_exe(self) -> Path | None:
+        """在解压目录里递归查找 MCC 可执行文件（兼容任意压缩包内层目录结构）。"""
+        for pattern in ("Mcc.Cli.exe", "Mcc.Cli", "Mcc.Cli*"):
+            try:
+                hits = sorted(self.mcc_dir.rglob(pattern))
+            except OSError:
+                continue
+            for hit in hits:
+                if hit.is_file():
+                    return hit
+        return None
 
     # ------------------------------------------------------------- steps
 
@@ -91,15 +113,22 @@ class MCCAutoSetup:
         self.download_dir.mkdir(parents=True, exist_ok=True)
 
         exe = self.exe_path()
-        if not exe.exists():
+        if exe is None or not exe.exists():
             self._extract_release()
+            exe = self.exe_path()
+        if exe is None or not exe.exists():
+            try:
+                listing = ", ".join(p.name for p in list(self.mcc_dir.iterdir())[:8]) or "(空)"
+            except OSError:
+                listing = "(不可读)"
+            raise FileNotFoundError(
+                f"MCC 可执行文件未找到（解压目录: {self.mcc_dir}，内容: {listing}）"
+            )
         if sys.platform != "win32":
             try:
                 os.chmod(exe, 0o755)
             except OSError:
                 pass
-        if not exe.exists():
-            raise FileNotFoundError(f"MCC 可执行文件未找到: {exe}")
 
         self._write_configs()
         self._install_bridge_plugin()
@@ -111,8 +140,7 @@ class MCCAutoSetup:
 
     def _extract_release(self) -> None:
         asset, kind = platform_asset()
-        url = self.download_url or f"{RELEASE_BASE}/{asset}"
-        archive = self.download_dir / (url.split("/")[-1] or asset)
+        archive = self.download_dir / asset
         if not archive.exists():
             raise FileNotFoundError(
                 f"MCC 发行包尚未缓存: {archive}（下载由插件异步执行，首次需要联网）"
@@ -124,43 +152,57 @@ class MCCAutoSetup:
         else:
             with tarfile.open(archive, "r:gz") as tf:
                 tf.extractall(self.mcc_dir)
-            # Some tars wrap the payload in a subfolder; flatten one level if so.
-            entries = [p for p in self.mcc_dir.iterdir()]
-            if len(entries) == 1 and entries[0].is_dir():
-                inner = entries[0]
-                for child in inner.iterdir():
-                    shutil.move(str(child), str(self.mcc_dir / child.name))
-                inner.rmdir()
         self.log.info("MCC auto-setup: 解压完成")
 
     async def download_release(self) -> Path:
-        """Download the platform release archive into the cache dir."""
+        """Download the platform release archive into the cache dir.
+
+        依次尝试：配置的镜像直链 → 本插件仓库的运行时附件 → MCC 官方发行包。
+        """
         asset, _ = platform_asset()
-        url = self.download_url or f"{RELEASE_BASE}/{asset}"
         self.download_dir.mkdir(parents=True, exist_ok=True)
-        archive = self.download_dir / (url.split("/")[-1] or asset)
+        archive = self.download_dir / asset
         if archive.exists() and archive.stat().st_size > 0:
             return archive
 
-        self.log.info(f"MCC auto-setup: 开始下载 {url}")
+        urls = []
+        if self.download_url:
+            urls.append(("配置的镜像", self.download_url))
+        urls.append(("随插件发行附件", f"{BUNDLED_RUNTIME_BASE}/{asset}"))
+        urls.append(("MCC 官方发布", f"{RELEASE_BASE}/{asset}"))
+
         timeout = aiohttp.ClientTimeout(total=None, sock_read=120)
+        last_error: Exception | None = None
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(url) as resp:
-                resp.raise_for_status()
-                total = int(resp.headers.get("Content-Length") or 0)
-                done = 0
-                last_report = 0
-                with open(archive, "wb") as fh:
-                    async for chunk in resp.content.iter_chunked(256 * 1024):
-                        fh.write(chunk)
-                        done += len(chunk)
-                        if total and done - last_report >= 10 * 1024 * 1024:
-                            last_report = done
-                            self.log.info(
-                                f"MCC auto-setup: 下载进度 {done * 100 // max(total, 1)}%"
-                            )
-        self.log.info(f"MCC auto-setup: 下载完成 -> {archive}")
-        return archive
+            for label, url in urls:
+                try:
+                    self.log.info(f"MCC auto-setup: 开始下载（{label}）{url}")
+                    async with session.get(url) as resp:
+                        resp.raise_for_status()
+                        total = int(resp.headers.get("Content-Length") or 0)
+                        done = 0
+                        last_report = 0
+                        tmp = archive.with_suffix(archive.suffix + ".part")
+                        with open(tmp, "wb") as fh:
+                            async for chunk in resp.content.iter_chunked(256 * 1024):
+                                fh.write(chunk)
+                                done += len(chunk)
+                                if total and done - last_report >= 10 * 1024 * 1024:
+                                    last_report = done
+                                    self.log.info(
+                                        f"MCC auto-setup: 下载进度 {done * 100 // max(total, 1)}%"
+                                    )
+                        if total and done < total:
+                            raise IOError(f"下载不完整: {done}/{total} 字节")
+                        tmp.replace(archive)
+                    self.log.info(f"MCC auto-setup: 下载完成 -> {archive}")
+                    return archive
+                except Exception as exc:  # noqa: BLE001 - 换下一个源继续
+                    last_error = exc
+                    self.log.warning(
+                        f"MCC auto-setup: 下载源不可用（{label}）: {type(exc).__name__}: {exc}"
+                    )
+        raise last_error if last_error else IOError("所有下载源均失败")
 
     def _write_configs(self) -> None:
         host, port = "localhost", 25565
