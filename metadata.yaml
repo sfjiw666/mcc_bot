@@ -2,6 +2,6 @@ name: astrbot_plugin_mcc_bot
 display_name: MCC 机器人控制台
 desc: 通过 MCC 2.0 (Minecraft Console Client) 桥接插件操控 Minecraft 角色在线游玩：状态监控、聊天、指令、寻路移动、WebUI 可视化控制台。
 short_desc: 让 AstrBot 操控 MCC 中的 MC 角色，含 WebUI 实况控制台。
-version: v1.0.0
+version: v1.0.1
 author: sfjiw
 repo: https://github.com/sfjiw666/mcc_bot

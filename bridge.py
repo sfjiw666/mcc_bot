@@ -157,6 +157,7 @@ class MCCBridge:
     async def _ws_loop(self) -> None:
         url = f"{self.base_url.replace('http', 'ws', 1)}/ws"
         reconnect_delay = 1.0
+        failures = 0
         while not self._closing:
             try:
                 session = await self._ensure_session()
@@ -168,6 +169,11 @@ class MCCBridge:
                 ) as ws:
                     self.ws_connected = True
                     reconnect_delay = 1.0
+                    if failures:
+                        self.log.info(
+                            f"MCC bridge websocket 已恢复连接: {url}（此前连续失败 {failures} 次）"
+                        )
+                    failures = 0
                     self.log.info(f"MCC bridge websocket connected: {url}")
                     async for msg in ws:
                         if msg.type == aiohttp.WSMsgType.TEXT:
@@ -181,10 +187,21 @@ class MCCBridge:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - reconnect loop
-                self.log.warning(
-                    f"MCC bridge websocket dropped: {type(exc).__name__}: {exc} | "
-                    + traceback.format_exc(limit=6)
-                )
+                failures += 1
+                detail = f"{type(exc).__name__}: {exc}".replace("\n", " ")[:300]
+                if failures == 1:
+                    # 第一条带完整堆栈，便于定位；其余只记一行，避免刷屏。
+                    self.log.warning(
+                        "MCC bridge websocket 连接失败（将持续重试，"
+                        "请确认 MCC 已启动且 mcc_remote_bridge 已加载、"
+                        "bridge_host/bridge_port 配置正确）: "
+                        + detail
+                    )
+                    self.log.debug(traceback.format_exc(limit=6))
+                elif failures % 10 == 0:
+                    self.log.warning(
+                        f"MCC bridge websocket 仍无法连接（已连续失败 {failures} 次）: {detail}"
+                    )
             finally:
                 self.ws_connected = False
             if self._closing:
