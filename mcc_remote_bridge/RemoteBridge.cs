@@ -78,11 +78,13 @@ public sealed class RemoteBridge : IPlugin
         if (context.CurrentSession is { } live)
             AttachSession(live);
 
-        StartListener();
-        StartStatusLoop();
-        context.Logger.LogInformation(
-            "Remote bridge {0} listening on http://{1}:{2}/ (auth {3}).",
-            PluginVersion, _settings.BindHost, _settings.Port, _settings.AuthToken.Length > 0 ? "token" : "loopback");
+        if (StartListener())
+        {
+            StartStatusLoop();
+            context.Logger.LogInformation(
+                "Remote bridge {0} listening on http://{1}:{2}/ (auth {3}).",
+                PluginVersion, _settings.BindHost, _settings.Port, _settings.AuthToken.Length > 0 ? "token" : "loopback");
+        }
         return Task.CompletedTask;
     }
 
@@ -213,7 +215,7 @@ public sealed class RemoteBridge : IPlugin
 
     // ---------------------------------------------------------------- HTTP listener
 
-    private void StartListener()
+    private bool StartListener()
     {
         _lifecycleCts = new CancellationTokenSource();
         CancellationToken token = _lifecycleCts.Token;
@@ -227,7 +229,7 @@ public sealed class RemoteBridge : IPlugin
         catch (Exception ex)
         {
             _context.Logger.LogError("Remote bridge cannot bind http://{0}:{1}/: {2}", host, _settings.Port, ex.Message);
-            return;
+            return false;
         }
 
         _listener = listener;
@@ -240,10 +242,11 @@ public sealed class RemoteBridge : IPlugin
             // Port in use, missing URL reservation, or another listener already bound.
             _context.Logger.LogError("Remote bridge failed to start on http://{0}:{1}/: {2}", host, _settings.Port, ex.Message);
             _listener = null;
-            return;
+            return false;
         }
 
         _acceptTask = Task.Run(() => AcceptLoopAsync(listener, token), token);
+        return true;
     }
 
     private async Task AcceptLoopAsync(HttpListener listener, CancellationToken token)
@@ -415,7 +418,9 @@ public sealed class RemoteBridge : IPlugin
             {
                 JsonElement body = await ReadJsonBodyAsync(req).ConfigureAwait(false);
                 string target = ReadString(body, "server");
-                string input = target.Length == 0 ? "reco" : $"connect {target}";
+                // MCC's slash-mode dispatcher needs the leading slash; a bare
+                // "connect ..." line would be treated as chat and dropped.
+                string input = target.Length == 0 ? "/reco" : $"/connect {target}";
                 InputRouting routing = await _context.Client.Commands.HandleInputAsync(input, token).ConfigureAwait(false);
                 await WriteJsonAsync(ctx.Response, 200, RoutingPayload(routing)).ConfigureAwait(false);
                 return false;

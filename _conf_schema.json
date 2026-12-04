@@ -1,4 +1,40 @@
 {
+  "auto_setup_mcc": {
+    "description": "自动安装并启动 MCC",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后若未检测到已运行的 MCC 桥接，插件会自动下载 MCC 2.0、装好桥接插件、生成离线账号配置并启动，全程免手动部署。已有 MCC 时可关闭"
+  },
+  "mc_username": {
+    "description": "MC 角色名（离线账号）",
+    "type": "string",
+    "default": "AstrBot",
+    "hint": "自动安装 MCC 时使用的离线登录名，也是游戏内显示的名字"
+  },
+  "auto_connect": {
+    "description": "MCC 启动后自动连接服务器",
+    "type": "bool",
+    "default": false,
+    "hint": "开启并填写下方服务器地址后，MCC 启动并桥接成功后会自动进入该服务器"
+  },
+  "mc_server_address": {
+    "description": "MC 服务器地址",
+    "type": "string",
+    "default": "",
+    "hint": "格式 host:port 或已保存的服务器名，例如 127.0.0.1:25565"
+  },
+  "mcc_download_url": {
+    "description": "MCC 下载直链（可选）",
+    "type": "string",
+    "default": "",
+    "hint": "留空则按平台自动选择 GitHub 官方发行包；服务器访问 GitHub 困难时可填镜像/自建直链（zip 或 tar.gz）"
+  },
+  "mcc_data_dir": {
+    "description": "MCC 数据目录（可选）",
+    "type": "string",
+    "default": "",
+    "hint": "自动安装时 MCC 及其配置的存放位置；留空使用插件数据目录 data/plugin_data/astrbot_plugin_mcc_bot/mcc"
+  },
   "bridge_host": {
     "description": "MCC 桥接地址",
     "type": "string",
@@ -19,10 +55,10 @@
     "hint": "与 MCC 插件 settings.toml 中的 AuthToken 保持一致；留空表示本机无鉴权"
   },
   "manage_mcc_process": {
-    "description": "由本插件托管 MCC 进程",
+    "description": "手动托管 MCC 进程",
     "type": "bool",
     "default": false,
-    "hint": "开启后可在 WebUI/指令里启动、停止、重启 MCC 本体；不开则只连接已运行的 MCC"
+    "hint": "高级选项：使用你手动填写的 MCC 路径启动进程（自动安装模式下无需开启）"
   },
   "mcc_exe_path": {
     "description": "MCC 可执行文件路径",

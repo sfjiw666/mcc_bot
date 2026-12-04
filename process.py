@@ -55,6 +55,19 @@ class MCCProcessManager:
 
     # ------------------------------------------------------------- control
 
+    def send_command(self, text: str) -> bool:
+        """Write one line into MCC's stdin (MCC host command, e.g. '/plugins install ... yes')."""
+        proc = self._process
+        if proc is None or proc.stdin is None or proc.poll() is not None:
+            return False
+        try:
+            proc.stdin.write((text.rstrip("\n") + "\n").encode("utf-8", errors="replace"))
+            proc.stdin.flush()
+            self._log_line("system", f"-> MCC stdin: {text}")
+            return True
+        except (OSError, ValueError):
+            return False
+
     async def start(self) -> dict[str, Any]:
         if not self.is_configured():
             return {"ok": False, "error": "未配置 MCC 可执行文件路径或配置目录"}

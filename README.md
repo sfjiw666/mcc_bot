@@ -33,14 +33,16 @@ AstrBot WebUI ──► 插件详情页 → 「MC 控制台」视图
 | Minecraft 服务器 | MCC 支持的 Java 版服务器（1.8.9 ~ 26.3） |
 | Python 依赖 | aiohttp（requirements.txt 已声明） |
 
-## 安装
+## 安装（装好即用）
 
 1. 把本仓库放入 `AstrBot/data/plugins/`（WebUI 插件市场「从 GitHub 仓库安装」填仓库地址，
    或下载 zip 后「从文件安装」均可）。
-2. 把仓库里的 `mcc_remote_bridge/` 文件夹复制到 **MCC 的插件目录**（配置目录的同级
-   `plugins/` 文件夹，详见 [mcc_remote_bridge/README.md](mcc_remote_bridge/README.md)），
-   启动 MCC（MCC 会在运行时自动编译该源码插件）。
-3. 在 WebUI 插件配置页确认桥接地址端口（默认 127.0.0.1:8765）。
+2. 完成。**首次触发任意 /mc 指令或打开控制台时**，插件会自动：
+   下载 MCC 2.0（按平台选择官方发行包，支持自定义镜像直链）→ 解压到插件数据目录 →
+   生成离线账号与服务器配置 → 安装附带的 `mcc_remote_bridge` 桥接插件 → 启动 MCC →
+   建立 WebSocket 桥接 →（可选）自动进入配置的服务器。
+3. 已有自建 MCC？在配置里关闭「自动安装」或改填手动路径即可；外部 MCC 在线时插件直接复用，不会重复启动。
+4. 要自动进服：配置里开启「MCC 启动后自动连接服务器」并填写地址（如 127.0.0.1:25565）。
 
 ## 指令一览（`/mc ...`）
 

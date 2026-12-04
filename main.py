@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
 
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import MessageChain, filter
@@ -26,6 +27,7 @@ from astrbot.api.web import error_response, json_response, request, stream_respo
 from astrbot.core.star.filter.command import GreedyStr
 
 from .bridge import BridgeError, MCCBridge, format_event_line
+from .mcsetup import MCCAutoSetup
 from .process import MCCProcessManager
 
 PLUGIN_NAME = "astrbot_plugin_mcc_bot"
@@ -77,14 +79,104 @@ class MCBotPlugin(Star):
         if self._started:
             return
         self._started = True
+
+        # 1) 外部 MCC 已经在跑：直接使用现有实例。
+        try:
+            await self.bridge.probe(timeout=3.0)
+            logger.info("检测到已在运行的 MCC 桥接，直接使用现有实例")
+            await self.bridge.start()
+            return
+        except Exception:
+            pass
+
+        # 2) WS 常驻重连：MCC 何时启动都能自动接上。
         await self.bridge.start()
+
+        # 3) 手动托管模式（用户自己填了 MCC 路径）。
         if bool(self.config.get("manage_mcc_process")) and self.process_mgr.is_configured():
-            if not self.process_mgr.is_running():
-                result = await self.process_mgr.start()
-                if result.get("ok"):
-                    logger.info("MCC process started by plugin (pid %s)", result.get("pid"))
-                else:
-                    logger.warning("MCC auto start failed: %s", result.get("error"))
+            await self._start_managed_process()
+            return
+
+        # 4) 全自动模式：下载 MCC、装桥接插件、启动并桥接。
+        if bool(self.config.get("auto_setup_mcc", True)):
+            asyncio.create_task(self._auto_setup_and_start())
+
+    async def _start_managed_process(self) -> None:
+        if self.process_mgr.is_running():
+            return
+        result = await self.process_mgr.start()
+        if result.get("ok"):
+            logger.info(f"MCC 进程已由插件启动 (pid {result.get('pid')})")
+        else:
+            logger.warning(f"MCC 进程启动失败: {result.get('error')}")
+
+    async def _auto_setup_and_start(self) -> None:
+        try:
+            from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
+
+            base = Path(get_astrbot_plugin_data_path())
+        except Exception:
+            base = Path("data")
+        configured_dir = str(self.config.get("mcc_data_dir") or "").strip()
+        data_dir = Path(configured_dir) if configured_dir else base / (getattr(self, "name", None) or PLUGIN_NAME)
+
+        setup = MCCAutoSetup(
+            logger=logger,
+            data_dir=data_dir,
+            username=str(self.config.get("mc_username") or "AstrBot"),
+            download_url=str(self.config.get("mcc_download_url") or ""),
+            bundled_bridge_dir=Path(__file__).parent / "mcc_remote_bridge",
+        )
+        try:
+            await setup.download_release()
+            paths = await setup.ensure_ready()
+        except Exception as exc:
+            logger.error(
+                f"MCC 自动安装失败: {type(exc).__name__}: {exc}"
+                "（请检查服务器能否访问 GitHub；或在插件配置里手动填写 MCC 路径并开启托管模式）"
+            )
+            return
+
+        self.process_mgr = MCCProcessManager(
+            exe_path=paths["exe_path"],
+            config_dir=paths["config_dir"],
+            logger=logger,
+        )
+        await self._start_managed_process()
+        asyncio.create_task(self._register_bridge_plugin(Path(paths["plugins_dir"])))
+
+        server = str(self.config.get("mc_server_address") or "").strip()
+        if bool(self.config.get("auto_connect")) and server:
+            asyncio.create_task(self._auto_connect_when_ready(server))
+
+    async def _register_bridge_plugin(self, plugins_dir: Path) -> None:
+        """让 MCC 官方安装器登记桥接插件（生成 plugins.lock.toml，自动发现依赖它）。"""
+        lock = plugins_dir / "plugins.lock.toml"
+        if lock.exists():
+            return  # 已登记过，重启时 MCC 会自动发现并加载
+        await asyncio.sleep(4)  # 等 MCC 命令系统就绪
+        target = (plugins_dir / "mcc-remote-bridge").resolve()
+        ok = self.process_mgr.send_command(f"/plugins install {target.as_posix()} yes")
+        if ok:
+            logger.info("已通过 MCC 安装器登记桥接插件（首次启动执行一次）")
+        else:
+            logger.warning("无法向 MCC 发送安装命令（进程未就绪或已退出）")
+
+    async def _auto_connect_when_ready(self, server: str) -> None:
+        for _ in range(120):
+            try:
+                await self.bridge.probe(timeout=2.0)
+                break
+            except Exception:
+                await asyncio.sleep(1)
+        else:
+            logger.warning("MCC 桥接长时间未就绪，自动连接服务器已取消")
+            return
+        try:
+            await self.bridge.connect(server)
+            logger.info(f"MCC 已自动连接服务器: {server}")
+        except BridgeError as exc:
+            logger.warning(f"MCC 自动连接服务器失败: {exc}")
 
     async def terminate(self):
         self._started = False
@@ -549,7 +641,11 @@ class MCBotPlugin(Star):
                 "status": status,
                 "ws": self.bridge.ws_connected,
                 "process": {
-                    "managed": bool(self.config.get("manage_mcc_process")) and self.process_mgr.is_configured(),
+                    "managed": self.process_mgr.is_configured()
+                    and (
+                        bool(self.config.get("manage_mcc_process"))
+                        or bool(self.config.get("auto_setup_mcc", True))
+                    ),
                     "running": self.process_mgr.is_running(),
                     "started_at": self.process_mgr.started_at,
                 },

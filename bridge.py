@@ -92,6 +92,16 @@ class MCCBridge:
             self._session = aiohttp.ClientSession(timeout=timeout)
         return self._session
 
+    async def probe(self, timeout: float = 3.0) -> dict[str, Any]:
+        """Short-timeout health check used before auto-starting MCC."""
+        session = await self._ensure_session()
+        async with session.get(
+            f"{self.base_url}/health",
+            headers=self._headers(),
+            timeout=aiohttp.ClientTimeout(total=timeout),
+        ) as resp:
+            return await resp.json(content_type=None)
+
     async def get(self, path: str, **params: Any) -> dict[str, Any]:
         session = await self._ensure_session()
         try:
