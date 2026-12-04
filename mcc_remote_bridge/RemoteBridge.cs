@@ -34,7 +34,7 @@ using Umpk.Pathfinding.Goals;
 public sealed class RemoteBridge : IPlugin
 {
     private const string PluginId = "mcc-remote-bridge";
-    private const string PluginVersion = "1.0.1";
+    private const string PluginVersion = "1.0.4";
 
     private PluginContext _context = null!;
     private BridgeSettings _settings = new();
@@ -428,8 +428,25 @@ public sealed class RemoteBridge : IPlugin
 
             case "/disconnect":
             {
-                await _context.Client.StopAsync().ConfigureAwait(false);
-                await WriteJsonAsync(ctx.Response, 200, OkPayload()).ConfigureAwait(false);
+                // 语义是"断开会话但 MCC 保持运行"。MCC 2.0 没有 /disconnect 命令，
+                // Client.StopAsync 会停掉整个客户端（连带停用插件、关闭桥接监听），
+                // 会话工厂又是 internal。用 UMPK 客户端的 DisconnectAsync 做一次
+                // 干净的本地断开：会话结束，客户端与插件保持存活。
+                try
+                {
+                    ISessionScope? session = _context.CurrentSession;
+                    if (session is null)
+                    {
+                        await WriteJsonAsync(ctx.Response, 200, OkPayload()).ConfigureAwait(false);
+                        return false; // 本就未连接
+                    }
+                    await session.Client.DisconnectAsync(token).ConfigureAwait(false);
+                    await WriteJsonAsync(ctx.Response, 200, OkPayload()).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    await WriteJsonAsync(ctx.Response, 500, Fail(ex.Message)).ConfigureAwait(false);
+                }
                 return false;
             }
 

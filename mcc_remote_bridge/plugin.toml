@@ -1,6 +1,6 @@
 schema-version = 2
 id = "mcc-remote-bridge"
-version = "1.0.1"
+version = "1.0.4"
 kind = "source"
 target = "any"
 entry = "RemoteBridge.cs"
