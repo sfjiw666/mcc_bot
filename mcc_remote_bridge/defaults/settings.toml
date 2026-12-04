@@ -1,0 +1,22 @@
+# mcc-remote-bridge defaults. User values live in the plugin's settings.toml next to
+# its user data folder and override these on update.
+
+# TCP port of the HTTP + WebSocket bridge.
+Port = 8765
+
+# Bind address. 127.0.0.1 keeps the bridge on this machine (recommended).
+# A wildcard ("+") or LAN address exposes the bridge beyond localhost; pair it with AuthToken.
+BindHost = "127.0.0.1"
+
+# Shared secret. When set, every request must present it through the X-Bridge-Token
+# header or the token query parameter. When empty, only loopback clients may connect.
+AuthToken = ""
+
+# How many chat/system lines the bridge keeps for /chatlog.
+MaxLogLines = 300
+
+# Milliseconds between status broadcasts to connected WebSocket viewers.
+StatusIntervalMs = 1000
+
+# Allow non-loopback clients when AuthToken is empty. Not recommended.
+AllowNonLoopback = false

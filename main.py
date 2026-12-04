@@ -1,0 +1,668 @@
+"""astrbot_plugin_mcc_bot
+
+Let an AstrBot bot steer a Minecraft character played by Minecraft Console Client 2.0
+(MCC). The MCC side runs the ``mcc-remote-bridge`` DMCBK plugin, which exposes a local
+HTTP + WebSocket control surface; this plugin consumes it and provides:
+
+* the ``/mc ...`` chat command group (status, chat, server commands, movement, ...),
+* LLM tools so ``@bot 去看看周围`` style natural-language control works,
+* an AstrBot WebUI view (``views/console``) that renders live status and operations,
+* optional MCC process management (start/stop/restart from the WebUI),
+* event push into subscribed chat sessions.
+
+All game traffic goes through the bridge client in ``bridge.py``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+
+from astrbot.api import AstrBotConfig, logger
+from astrbot.api.event import MessageChain, filter
+from astrbot.api.event import AstrMessageEvent
+from astrbot.api.star import Context, Star
+from astrbot.api.web import error_response, json_response, request, stream_response
+from astrbot.core.star.filter.command import GreedyStr
+
+from .bridge import BridgeError, MCCBridge, format_event_line
+from .process import MCCProcessManager
+
+PLUGIN_NAME = "astrbot_plugin_mcc_bot"
+PUSH_MAX_CHARS = 1600
+
+# Actions the WebUI and chat commands share with the bridge.
+ACTION_SPECS = {
+    "look": "转向指定坐标或角度",
+    "move": "直线移动到指定坐标",
+    "nav": "寻路到指定坐标",
+    "dig": "挖掘指定坐标的方块",
+    "use": "使用/放置指定坐标的方块",
+    "attack": "攻击指定实体或最近的生物",
+    "respawn": "重生",
+    "slot": "切换快捷栏(0-8)",
+    "sneak": "潜行开关",
+    "sprint": "疾跑开关",
+    "swing": "挥手",
+}
+
+
+class MCBotPlugin(Star):
+    def __init__(self, context: Context, config: AstrBotConfig):
+        super().__init__(context)
+        self.config = config
+
+        self.bridge = MCCBridge(
+            host=str(config.get("bridge_host") or "127.0.0.1"),
+            port=int(config.get("bridge_port") or 8765),
+            token=str(config.get("bridge_token") or ""),
+            request_timeout=float(config.get("request_timeout") or 30.0),
+            logger=logger,
+        )
+        self.process_mgr = MCCProcessManager(
+            exe_path=str(config.get("mcc_exe_path") or ""),
+            config_dir=str(config.get("mcc_config_dir") or ""),
+            logger=logger,
+        )
+
+        self.bridge.on_event(self._on_bridge_event)
+        self._sse_queues: set[asyncio.Queue] = set()
+        self._started = False
+        self._register_web_apis()
+
+    # ================================================================ lifecycle
+
+    async def _ensure_started(self) -> None:
+        """Start background work on first use (the plugin __init__ has no loop yet)."""
+        if self._started:
+            return
+        self._started = True
+        await self.bridge.start()
+        if bool(self.config.get("manage_mcc_process")) and self.process_mgr.is_configured():
+            if not self.process_mgr.is_running():
+                result = await self.process_mgr.start()
+                if result.get("ok"):
+                    logger.info("MCC process started by plugin (pid %s)", result.get("pid"))
+                else:
+                    logger.warning("MCC auto start failed: %s", result.get("error"))
+
+    async def terminate(self):
+        self._started = False
+        await self.bridge.stop()
+        # The MCC child process is intentionally left running: AstrBot may just be
+        # reloading this plugin, and an idle MCC keeps its session for the next load.
+        for queue in self._sse_queues:
+            queue.put_nowait(None)
+        self._sse_queues.clear()
+
+    # ================================================================ event push
+
+    async def _on_bridge_event(self, event: dict) -> None:
+        """Forward selected bridge events to chat sessions and SSE viewers."""
+        # SSE viewers see everything.
+        payload = json.dumps(event, ensure_ascii=False, default=str)
+        for queue in list(self._sse_queues):
+            try:
+                queue.put_nowait(payload)
+            except asyncio.QueueFull:
+                pass  # a slow viewer drops frames rather than blocking the pump
+
+        etype = event.get("type")
+        umos = list(self.config.get("push_umos") or [])
+        if not umos:
+            return
+        text: str | None = None
+        if etype == "chat" and bool(self.config.get("push_chat")):
+            sender = event.get("sender")
+            text = f"💬 {f'{sender}: ' if sender else ''}{event.get('text') or ''}"
+        elif etype == "death" and bool(self.config.get("push_death", True)):
+            text = "💀 Minecraft 机器人死亡了，可用 /mc respawn 让它重生"
+        elif etype == "respawned" and bool(self.config.get("push_death", True)):
+            text = "✨ 机器人已重生"
+        elif etype == "session_started" and bool(self.config.get("push_session", True)):
+            text = f"🟢 Minecraft 机器人已进入服务器 ({event.get('username') or ''})"
+        elif etype == "session_ended" and bool(self.config.get("push_session", True)):
+            reason = event.get("reason")
+            text = f"🔴 Minecraft 机器人离开了服务器 {f'（{reason}）' if reason else ''}"
+        if not text:
+            return
+        text = text[:PUSH_MAX_CHARS]
+        chain = MessageChain().message(text)
+        for umo in umos:
+            try:
+                await self.context.send_message(umo, chain)
+            except Exception as exc:  # noqa: BLE001 - one dead session must not block others
+                logger.warning("push to %s failed: %s", umo, exc)
+
+    def _is_admin(self, event: AstrMessageEvent) -> bool:
+        if event.is_admin():
+            return True
+        extra = {str(u).strip() for u in (self.config.get("extra_admins") or [])}
+        return str(event.get_sender_id()).strip() in extra
+
+    def _bind_push_session(self, umo: str, remove: bool = False) -> list[str]:
+        umos = list(self.config.get("push_umos") or [])
+        if remove:
+            umos = [u for u in umos if u != umo]
+        elif umo not in umos:
+            umos.append(umo)
+        self.config["push_umos"] = umos
+        self.config.save_config()
+        return umos
+
+    @staticmethod
+    def _err(event: AstrMessageEvent, message: str):
+        return event.plain_result(f"❌ {message}")
+
+    async def _bridge_call(self, coro):
+        """Await a bridge call and translate BridgeError into a friendly message."""
+        await self._ensure_started()
+        try:
+            return await coro, None
+        except BridgeError as exc:
+            return None, str(exc)
+
+    # ================================================================ commands
+
+    @filter.command_group("mc")
+    def mc(self):
+        """Minecraft 机器人控制指令组"""
+
+    @mc.command("status")
+    async def mc_status(self, event: AstrMessageEvent):
+        """查看机器人当前状态"""
+        result, err = await self._bridge_call(self.bridge.full_status())
+        if err:
+            yield event.plain_result(f"❌ {err}（MCC 未运行？）")
+            return
+        status = result or {}
+        yield event.plain_result(self.bridge.summarize_status(status))
+
+    @mc.command("say")
+    async def mc_say(self, event: AstrMessageEvent, message: GreedyStr):
+        """让机器人在游戏里说话：/mc say 大家好"""
+        result, err = await self._bridge_call(self.bridge.send_chat(message))
+        if err:
+            yield event.plain_result(f"❌ {err}")
+            return
+        yield event.plain_result(f"💬 已在游戏内发言：{message}")
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @mc.command("cmd")
+    async def mc_cmd(self, event: AstrMessageEvent, command: GreedyStr):
+        """以机器人身份执行服务器命令：/mc cmd list"""
+        command = command.strip()
+        if not command:
+            yield event.plain_result("用法：/mc cmd <命令>")
+            return
+        result, err = await self._bridge_call(self.bridge.send_command(command))
+        if err:
+            yield event.plain_result(f"❌ {err}")
+            return
+        yield event.plain_result(f"⌘ 已执行 /{command.lstrip('/')}（结果看游戏内聊天 /mc log）")
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @mc.command("connect")
+    async def mc_connect(self, event: AstrMessageEvent, server: str = ""):
+        """连接服务器：/mc connect [服务器名或host:port]，留空用/reco重连"""
+        result, err = await self._bridge_call(self.bridge.connect(server))
+        if err:
+            yield event.plain_result(f"❌ {err}")
+            return
+        msg = result.get("message") or f"已发起连接 {server or '(上次服务器)'}"
+        yield event.plain_result(f"🔌 {msg}")
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @mc.command("disconnect")
+    async def mc_disconnect(self, event: AstrMessageEvent):
+        """断开服务器连接"""
+        _, err = await self._bridge_call(self.bridge.disconnect())
+        if err:
+            yield event.plain_result(f"❌ {err}")
+            return
+        yield event.plain_result("🔌 已断开连接")
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @mc.command("host")
+    async def mc_host(self, event: AstrMessageEvent, user_input: GreedyStr):
+        """执行 MCC 本体命令（connect/reco/health/look 等）：/mc host <命令>"""
+        result, err = await self._bridge_call(self.bridge.host_command(user_input))
+        if err:
+            yield event.plain_result(f"❌ {err}")
+            return
+        parts = [f"action={result.get('action')}"]
+        if result.get("status"):
+            parts.append(f"status={result['status']}")
+        if result.get("message"):
+            parts.append(str(result["message"])[:800])
+        yield event.plain_result(" | ".join(parts))
+
+    @mc.command("players")
+    async def mc_players(self, event: AstrMessageEvent):
+        """查看在线玩家"""
+        result, err = await self._bridge_call(self.bridge.full_status())
+        if err:
+            yield event.plain_result(f"❌ {err}")
+            return
+        players = (result or {}).get("players") or []
+        if not players:
+            yield event.plain_result("未连接或没有在线玩家")
+            return
+        lines = [f"在线玩家 {len(players)}："]
+        for player in players[:50]:
+            name = player.get("name") or "?"
+            latency = player.get("latency")
+            gamemode = player.get("gamemode") or ""
+            lines.append(f"· {name}（{gamemode}{'，' + str(latency) + 'ms' if latency is not None else ''}）")
+        yield event.plain_result("\n".join(lines)[:PUSH_MAX_CHARS])
+
+    @mc.command("pos")
+    async def mc_pos(self, event: AstrMessageEvent):
+        """查看机器人位置"""
+        result, err = await self._bridge_call(self.bridge.full_status())
+        if err:
+            yield event.plain_result(f"❌ {err}")
+            return
+        self_info = (result or {}).get("self") or {}
+        if not self_info:
+            yield event.plain_result("未连接服务器")
+            return
+        pos = self_info.get("position") or {}
+        yield event.plain_result(
+            f"📍 {pos.get('x')}, {pos.get('y')}, {pos.get('z')} | "
+            f"{self_info.get('dimension') or '?'} | {self_info.get('gamemode') or '?'} | "
+            f"朝向 yaw={self_info.get('yaw')} pitch={self_info.get('pitch')}"
+        )
+
+    @mc.command("inv")
+    async def mc_inv(self, event: AstrMessageEvent):
+        """查看机器人背包"""
+        result, err = await self._bridge_call(self.bridge.inventory())
+        if err:
+            yield event.plain_result(f"❌ {err}")
+            return
+        inv = result or {}
+        slots = inv.get("slots") or []
+        items = [s for s in slots if s and s.get("item")]
+        if not items:
+            yield event.plain_result("背包是空的（或未连接）")
+            return
+        held = inv.get("held_slot")
+        lines = [f"背包物品 {len(items)} 种（手持栏位 {held}）："]
+        for slot in items[:40]:
+            name = slot.get("name") or slot.get("item")
+            count = slot.get("count") or 1
+            marker = "✋" if slot.get("slot") == held else "·"
+            damage = ""
+            if slot.get("max_damage") and slot.get("damage"):
+                damage = f"（耐久 {slot['max_damage'] - slot['damage']}/{slot['max_damage']}）"
+            lines.append(f"{marker} {name} x{count}{damage}")
+        yield event.plain_result("\n".join(lines)[:PUSH_MAX_CHARS])
+
+    @mc.command("log")
+    async def mc_log(self, event: AstrMessageEvent, limit: int = 15):
+        """查看最近的游戏聊天：/mc log [条数]"""
+        limit = max(1, min(limit, 100))
+        result, err = await self._bridge_call(self.bridge.chatlog(limit))
+        if err:
+            yield event.plain_result(f"❌ {err}")
+            return
+        lines = result or []
+        if not lines:
+            yield event.plain_result("暂无聊天记录")
+            return
+        out = []
+        for line in lines:
+            sender = line.get("sender")
+            out.append(f"{f'{sender}: ' if sender else ''}{line.get('text') or ''}")
+        yield event.plain_result(("\n".join(out))[:PUSH_MAX_CHARS])
+
+    @mc.command("bind")
+    async def mc_bind(self, event: AstrMessageEvent):
+        """把当前会话加入游戏事件推送"""
+        umos = self._bind_push_session(event.unified_msg_origin)
+        yield event.plain_result(f"✅ 已订阅推送（共 {len(umos)} 个会话）")
+
+    @mc.command("unbind")
+    async def mc_unbind(self, event: AstrMessageEvent):
+        """把当前会话移出游戏事件推送"""
+        umos = self._bind_push_session(event.unified_msg_origin, remove=True)
+        yield event.plain_result(f"✅ 已退订推送（剩余 {len(umos)} 个会话）")
+
+    @mc.command("goto")
+    async def mc_goto(self, event: AstrMessageEvent, x: float, y: float, z: float, range_: int = 0):
+        """寻路走到坐标：/mc goto x y z [允许偏差]"""
+        result, err = await self._bridge_call(self.bridge.game_action("nav", x=x, y=y, z=z, range=range_))
+        if err:
+            yield event.plain_result(f"❌ {err}")
+            return
+        yield event.plain_result(f"🚶 正在寻路到 {x}, {y}, {z}")
+
+    @mc.command("look")
+    async def mc_look(self, event: AstrMessageEvent, x: float, y: float, z: float):
+        """看向坐标：/mc look x y z"""
+        result, err = await self._bridge_call(self.bridge.game_action("look", x=x, y=y, z=z))
+        if err:
+            yield event.plain_result(f"❌ {err}")
+            return
+        yield event.plain_result(f"👀 已看向 {x}, {y}, {z}")
+
+    @mc.command("dig")
+    async def mc_dig(self, event: AstrMessageEvent, x: int, y: int, z: int):
+        """挖掘指定坐标方块：/mc dig x y z"""
+        result, err = await self._bridge_call(self.bridge.game_action("dig", x=x, y=y, z=z))
+        if err:
+            yield event.plain_result(f"❌ {err}")
+            return
+        yield event.plain_result("⛏️ 挖掘完成（或已尝试）")
+
+    @mc.command("attack")
+    async def mc_attack(self, event: AstrMessageEvent, radius: float = 4.0):
+        """攻击附近生物：/mc attack [半径]"""
+        result, err = await self._bridge_call(self.bridge.game_action("attack", radius=radius))
+        if err:
+            yield event.plain_result(f"❌ {err}")
+            return
+        yield event.plain_result("⚔️ 已攻击附近目标")
+
+    @mc.command("respawn")
+    async def mc_respawn(self, event: AstrMessageEvent):
+        """让死亡机器人重生"""
+        result, err = await self._bridge_call(self.bridge.game_action("respawn"))
+        if err:
+            yield event.plain_result(f"❌ {err}")
+            return
+        yield event.plain_result("✨ 已请求重生")
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @mc.command("start")
+    async def mc_start(self, event: AstrMessageEvent):
+        """启动 MCC 进程（需在配置里开启托管）"""
+        if not self.process_mgr.is_configured():
+            yield event.plain_result("❌ 未配置 MCC 路径，请在插件配置页填写「托管 MCC 进程」相关项")
+            return
+        result = await self.process_mgr.start()
+        if result.get("ok"):
+            yield event.plain_result(f"✅ MCC 已启动（pid {result.get('pid')}）")
+        else:
+            yield event.plain_result(f"❌ {result.get('error')}")
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @mc.command("stop")
+    async def mc_stop(self, event: AstrMessageEvent):
+        """停止 MCC 进程（需在配置里开启托管）"""
+        result = await self.process_mgr.stop()
+        if result.get("ok"):
+            yield event.plain_result("✅ MCC 已停止")
+        else:
+            yield event.plain_result(f"❌ {result.get('error')}")
+
+    @mc.command("bridge")
+    async def mc_bridge(self, event: AstrMessageEvent):
+        """查看与 MCC 桥接的连接诊断"""
+        await self._ensure_started()
+        health = None
+        err = None
+        try:
+            health = await self.bridge.health()
+        except BridgeError as exc:
+            err = str(exc)
+        lines = [
+            f"桥接: {'✅ 已连接' if err is None else '❌ ' + err}",
+            f"WebSocket: {'✅' if self.bridge.ws_connected else '❌ 未连接'}",
+            f"MCC进程: {'运行中' if self.process_mgr.is_running() else '未由本插件运行'}（托管{'开' if bool(self.config.get('manage_mcc_process')) else '关'}）",
+        ]
+        if health:
+            lines.append(f"bridge版本: {health.get('version')} | MCC状态: {health.get('client_status')}")
+        yield event.plain_result("\n".join(lines))
+
+    # ================================================================ llm tools
+
+    @filter.llm_tool(name="mc_get_status")
+    async def tool_mc_status(self, event: AstrMessageEvent) -> str:
+        """获取Minecraft机器人的状态：是否在线、所在服务器、血量饥饿、位置坐标、在线玩家等。"""
+        try:
+            status = await self.bridge.full_status()
+            return self.bridge.summarize_status(status)
+        except BridgeError as exc:
+            return f"查询失败: {exc}"
+
+    @filter.llm_tool(name="mc_send_chat")
+    async def tool_mc_chat(self, event: AstrMessageEvent, message: str) -> str:
+        """让Minecraft机器人在游戏内聊天发言。
+
+        Args:
+            message(string): 要在游戏内说的话
+        """
+        try:
+            await self.bridge.send_chat(message)
+            return f"已在游戏内发言: {message}"
+        except BridgeError as exc:
+            return f"发言失败: {exc}"
+
+    @filter.llm_tool(name="mc_run_server_command")
+    async def tool_mc_command(self, event: AstrMessageEvent, command: str) -> str:
+        """以Minecraft机器人身份执行一条服务器命令(不带斜杠)。
+
+        Args:
+            command(string): 服务器命令，例如 list、say hello、spawn
+        """
+        try:
+            await self.bridge.send_command(command)
+            return f"已执行命令: /{command.lstrip('/')}"
+        except BridgeError as exc:
+            return f"执行失败: {exc}"
+
+    @filter.llm_tool(name="mc_navigate")
+    async def tool_mc_navigate(self, event: AstrMessageEvent, x: float, y: float, z: float) -> str:
+        """让Minecraft机器人寻路走到指定坐标。
+
+        Args:
+            x(number): 目标X坐标
+            y(number): 目标Y坐标
+            z(number): 目标Z坐标
+        """
+        try:
+            await self.bridge.game_action("nav", x=x, y=y, z=z, range=1)
+            return f"正在寻路到 {x}, {y}, {z}"
+        except BridgeError as exc:
+            return f"寻路失败: {exc}"
+
+    @filter.llm_tool(name="mc_look_at")
+    async def tool_mc_look(self, event: AstrMessageEvent, x: float, y: float, z: float) -> str:
+        """让Minecraft机器人转头看向指定坐标。
+
+        Args:
+            x(number): 目标X坐标
+            y(number): 目标Y坐标
+            z(number): 目标Z坐标
+        """
+        try:
+            await self.bridge.game_action("look", x=x, y=y, z=z)
+            return f"已看向 {x}, {y}, {z}"
+        except BridgeError as exc:
+            return f"失败: {exc}"
+
+    @filter.llm_tool(name="mc_recent_chat")
+    async def tool_mc_recent_chat(self, event: AstrMessageEvent) -> str:
+        """获取Minecraft服务器最近的游戏内聊天记录。"""
+        try:
+            lines = await self.bridge.chatlog(20)
+            if not lines:
+                return "暂无聊天记录"
+            out = []
+            for line in lines:
+                sender = line.get("sender")
+                out.append(f"{f'{sender}: ' if sender else ''}{line.get('text') or ''}")
+            return "\n".join(out)[:1500]
+        except BridgeError as exc:
+            return f"查询失败: {exc}"
+
+    @filter.llm_tool(name="mc_nearby_entities")
+    async def tool_mc_entities(self, event: AstrMessageEvent) -> str:
+        """获取Minecraft机器人周围的环境信息：位置、维度、血量、附近的玩家名单。"""
+        try:
+            status = await self.bridge.full_status()
+            self_info = status.get("self") or {}
+            players = status.get("players") or []
+            pos = self_info.get("position") or {}
+            return (
+                f"位置 {pos.get('x')},{pos.get('y')},{pos.get('z')}，"
+                f"维度 {self_info.get('dimension')}，血量 {self_info.get('health')}/20，"
+                f"饥饿 {self_info.get('food')}/20，附近玩家 {[p.get('name') for p in players]}"
+            )
+        except BridgeError as exc:
+            return f"查询失败: {exc}"
+
+    # ================================================================ web api
+
+    def _register_web_apis(self) -> None:
+        prefix = f"/{PLUGIN_NAME}"
+        register = self.context.register_web_api
+
+        register(f"{prefix}/status", self.api_status, ["GET"], "机器人状态快照")
+        register(f"{prefix}/inventory", self.api_inventory, ["GET"], "背包")
+        register(f"{prefix}/chatlog", self.api_chatlog, ["GET"], "最近聊天")
+        register(f"{prefix}/events", self.api_events, ["GET"], "事件 SSE 流")
+        register(f"{prefix}/chat", self.api_chat, ["POST"], "发送游戏聊天")
+        register(f"{prefix}/command", self.api_command, ["POST"], "执行服务器命令")
+        register(f"{prefix}/host", self.api_host, ["POST"], "执行 MCC 本体命令")
+        register(f"{prefix}/connect", self.api_connect, ["POST"], "连接服务器")
+        register(f"{prefix}/disconnect", self.api_disconnect, ["POST"], "断开连接")
+        register(f"{prefix}/action", self.api_action, ["POST"], "游戏动作(look/move/nav/...)")
+        register(f"{prefix}/process", self.api_process, ["POST"], "MCC 进程控制")
+        register(f"{prefix}/process_logs", self.api_process_logs, ["GET"], "MCC 进程日志")
+        register(f"{prefix}/push_sessions", self.api_push_sessions, ["GET"], "推送会话列表")
+
+    async def api_status(self):
+        await self._ensure_started()
+        try:
+            status = await self.bridge.full_status()
+        except BridgeError as exc:
+            status = {
+                "connected": False,
+                "client_status": "BridgeUnreachable",
+                "error": str(exc),
+            }
+        return json_response(
+            {
+                "status": status,
+                "ws": self.bridge.ws_connected,
+                "process": {
+                    "managed": bool(self.config.get("manage_mcc_process")) and self.process_mgr.is_configured(),
+                    "running": self.process_mgr.is_running(),
+                    "started_at": self.process_mgr.started_at,
+                },
+                "push_sessions": list(self.config.get("push_umos") or []),
+            }
+        )
+
+    async def api_inventory(self):
+        try:
+            return json_response(await self.bridge.inventory())
+        except BridgeError as exc:
+            return error_response(str(exc), status_code=502)
+
+    async def api_chatlog(self):
+        limit = request.query.get("limit", 50, type=int)
+        return json_response({"lines": self.bridge.cached_chat(limit)})
+
+    async def api_events(self):
+        queue: asyncio.Queue = asyncio.Queue(maxsize=200)
+        self._sse_queues.add(queue)
+
+        async def stream():
+            try:
+                yield 'data: {"type": "hello"}\n\n'
+                while True:
+                    item = await queue.get()
+                    if item is None:
+                        break
+                    yield f"data: {item}\n\n"
+            finally:
+                self._sse_queues.discard(queue)
+
+        return stream_response(stream())
+
+    async def api_chat(self):
+        payload = await request.json(default={})
+        message = str(payload.get("message") or "").strip()
+        if not message:
+            return error_response("message is required", status_code=400)
+        try:
+            await self.bridge.send_chat(message)
+            return json_response({"ok": True})
+        except BridgeError as exc:
+            return error_response(str(exc), status_code=502)
+
+    async def api_command(self):
+        payload = await request.json(default={})
+        command = str(payload.get("command") or "").strip()
+        if not command:
+            return error_response("command is required", status_code=400)
+        try:
+            data = await self.bridge.send_command(command)
+            return json_response({"ok": True, "result": data})
+        except BridgeError as exc:
+            return error_response(str(exc), status_code=502)
+
+    async def api_host(self):
+        payload = await request.json(default={})
+        user_input = str(payload.get("input") or "").strip()
+        if not user_input:
+            return error_response("input is required", status_code=400)
+        try:
+            data = await self.bridge.host_command(user_input)
+            return json_response({"ok": True, "result": data})
+        except BridgeError as exc:
+            return error_response(str(exc), status_code=502)
+
+    async def api_connect(self):
+        payload = await request.json(default={})
+        server = str(payload.get("server") or "").strip()
+        try:
+            data = await self.bridge.connect(server)
+            return json_response({"ok": True, "result": data})
+        except BridgeError as exc:
+            return error_response(str(exc), status_code=502)
+
+    async def api_disconnect(self):
+        try:
+            await self.bridge.disconnect()
+            return json_response({"ok": True})
+        except BridgeError as exc:
+            return error_response(str(exc), status_code=502)
+
+    async def api_action(self):
+        payload = await request.json(default={})
+        action = str(payload.get("action") or "").strip()
+        params = payload.get("params") or {}
+        if action not in ACTION_SPECS:
+            return error_response(f"unknown action: {action}", status_code=400)
+        if not isinstance(params, dict):
+            return error_response("params must be an object", status_code=400)
+        try:
+            data = await self.bridge.game_action(action, **params)
+            return json_response({"ok": True, "result": data})
+        except BridgeError as exc:
+            return error_response(str(exc), status_code=502)
+
+    async def api_process(self):
+        payload = await request.json(default={})
+        action = str(payload.get("action") or "").strip()
+        if action == "start":
+            result = await self.process_mgr.start()
+        elif action == "stop":
+            result = await self.process_mgr.stop()
+        elif action == "restart":
+            result = await self.process_mgr.restart()
+        else:
+            return error_response("action must be start|stop|restart", status_code=400)
+        return json_response(result)
+
+    async def api_process_logs(self):
+        limit = request.query.get("limit", 80, type=int)
+        return json_response({"lines": self.process_mgr.recent_logs(limit)})
+
+    async def api_push_sessions(self):
+        return json_response({"sessions": list(self.config.get("push_umos") or [])})

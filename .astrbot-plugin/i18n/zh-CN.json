@@ -1,0 +1,14 @@
+{
+  "metadata": {
+    "display_name": "MCC 机器人控制台",
+    "desc": "通过 MCC 2.0 桥接插件操控 Minecraft 角色：状态监控、聊天、指令、寻路移动与 WebUI 实时控制台。",
+    "short_desc": "让 AstrBot 操控 MCC 中的 MC 角色。"
+  },
+  "config": {},
+  "views": {
+    "console": {
+      "title": "MC 控制台",
+      "description": "查看机器人实时状态并对它进行操作：连接服务器、聊天、命令、寻路、挖掘、背包与事件流。"
+    }
+  }
+}

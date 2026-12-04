@@ -1,0 +1,10 @@
+# Python
+__pycache__/
+*.py[co]
+*.egg-info/
+.venv/
+
+# 运行/调试产物
+*.log
+*.zip
+dist/

@@ -1,0 +1,14 @@
+{
+  "metadata": {
+    "display_name": "MCC Bot Console",
+    "desc": "Control a Minecraft character through the MCC 2.0 bridge: live status, chat, commands, navigation and a real-time WebUI console.",
+    "short_desc": "Let AstrBot steer an MCC-powered Minecraft character."
+  },
+  "config": {},
+  "views": {
+    "console": {
+      "title": "MC Console",
+      "description": "Watch the bot live and operate it: connect, chat, commands, navigation, digging, inventory and the event stream."
+    }
+  }
+}

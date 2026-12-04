@@ -1,0 +1,5 @@
+[bridge]
+description = "Show the remote bridge status."
+reply = "Remote bridge {0}: {1}"
+not_running = "Remote bridge is not running: {0}"
+settings_help = "Settings: Port, BindHost, AuthToken, MaxLogLines, StatusIntervalMs, AllowNonLoopback."

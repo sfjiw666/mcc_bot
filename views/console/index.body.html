@@ -1,0 +1,129 @@
+<div class="wrap">
+      <header>
+        <h1>MCC 机器人控制台</h1>
+        <span id="badge-ws" class="badge">桥接检测中…</span>
+        <span id="badge-session" class="badge">会话检测中…</span>
+        <span id="badge-process" class="badge" hidden>MCC 进程</span>
+        <span class="spacer"></span>
+        <span id="refresh-note" class="refresh-note">SSE 实时推送</span>
+      </header>
+
+      <div class="grid">
+        <!-- ============ 左列 ============ -->
+        <div>
+          <div class="card" id="card-status">
+            <h2>角色状态 <span class="hint" id="status-updated"></span></h2>
+            <div id="offline-hint" class="kv" style="display: none">
+              <span class="v" style="color: var(--muted)">当前未连接服务器。可在下方「连接」输入服务器名或 host:port 连接。</span>
+            </div>
+            <div id="status-body" style="display: none">
+              <div class="bars">
+                <div class="bar-row"><span class="bar-label">血量</span> <div class="bar hp"><i id="bar-hp"></i></div> <span id="txt-hp">-</span></div>
+                <div class="bar-row"><span class="bar-label">饥饿</span> <div class="bar food"><i id="bar-food"></i></div> <span id="txt-food">-</span></div>
+                <div class="bar-row"><span class="bar-label">经验</span> <div class="bar xp"><i id="bar-xp"></i></div> <span id="txt-xp">-</span></div>
+                <span id="gamemode" class="gamemode-tag">-</span>
+              </div>
+              <div class="kv">
+                <span class="k">角色</span><span class="v" id="st-username">-</span>
+                <span class="k">服务器</span><span class="v" id="st-server">-</span>
+                <span class="k">位置</span><span class="v" id="st-pos">-</span>
+                <span class="k">维度</span><span class="v" id="st-dim">-</span>
+                <span class="k">朝向</span><span class="v" id="st-look">-</span>
+                <span class="k">地面/状态</span><span class="v" id="st-flags">-</span>
+                <span class="k">延迟 / TPS</span><span class="v" id="st-latency">-</span>
+                <span class="k">在线玩家</span><span class="v" id="st-players-count">-</span>
+              </div>
+              <div style="margin-top: 8px">
+                <ul class="players" id="player-list"></ul>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <h2>背包 <span class="hint" id="inv-hint"></span></h2>
+            <div class="inv-chips" id="inv-chips"><span style="color: var(--muted)">未加载</span></div>
+            <div class="row" style="margin-top: 10px">
+              <span class="hint" style="color: var(--muted); font-size: 12px">快捷栏</span>
+              <div class="hotbar" id="hotbar"></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <h2>操作 <span class="hint">动作经桥接下发到 MCC</span></h2>
+            <div class="row">
+              <input type="text" id="in-server" placeholder="服务器名或 host:port（留空=reco 重连）" style="flex: 1" />
+              <button id="btn-connect" class="primary">连接</button>
+              <button id="btn-disconnect" class="danger">断开</button>
+              <button id="btn-respawn">重生</button>
+            </div>
+            <div class="row">
+              <label>看向</label>
+              <input type="number" id="look-x" placeholder="x" /><input type="number" id="look-y" placeholder="y" /><input type="number" id="look-z" placeholder="z" />
+              <button id="btn-look">转向</button>
+              <span style="color: var(--border)">|</span>
+              <label>寻路到</label>
+              <input type="number" id="nav-x" placeholder="x" /><input type="number" id="nav-y" placeholder="y" /><input type="number" id="nav-z" placeholder="z" />
+              <button id="btn-nav" class="primary">寻路</button>
+              <button id="btn-move">直线走</button>
+            </div>
+            <div class="row">
+              <label>挖掘</label>
+              <input type="number" id="dig-x" placeholder="x" /><input type="number" id="dig-y" placeholder="y" /><input type="number" id="dig-z" placeholder="z" />
+              <button id="btn-dig">挖掘</button>
+              <span style="color: var(--border)">|</span>
+              <label>使用/放置</label>
+              <input type="number" id="use-x" placeholder="x" /><input type="number" id="use-y" placeholder="y" /><input type="number" id="use-z" placeholder="z" />
+              <button id="btn-use">使用</button>
+              <span style="color: var(--border)">|</span>
+              <label>攻击半径</label>
+              <input type="number" id="atk-radius" placeholder="4" style="width: 64px" />
+              <button id="btn-attack">攻击</button>
+            </div>
+            <div class="row">
+              <button id="btn-swing">挥手</button>
+              <button id="btn-sneak">潜行: 关</button>
+              <button id="btn-sprint">疾跑: 关</button>
+              <button id="btn-refresh-inv">刷新背包</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- ============ 右列 ============ -->
+        <div>
+          <div class="card">
+            <h2>游戏聊天 / 命令</h2>
+            <div class="row">
+              <input type="text" id="in-chat" placeholder="在游戏内说话…" style="flex: 1" />
+              <button id="btn-chat" class="primary">发送</button>
+            </div>
+            <div class="row">
+              <input type="text" id="in-cmd" placeholder="服务器命令，不带斜杠。如 list / spawn" style="flex: 1" />
+              <button id="btn-cmd">执行</button>
+            </div>
+            <div class="row">
+              <input type="text" id="in-host" placeholder="MCC 本体命令：connect 名字 / look 0 64 0 / health …" style="flex: 1" />
+              <button id="btn-host">MCC 执行</button>
+            </div>
+            <div class="log" id="chat-log"><span style="color: var(--muted)">加载中…</span></div>
+          </div>
+
+          <div class="card">
+            <h2>游戏事件</h2>
+            <ul class="events" id="event-list"></ul>
+          </div>
+
+          <div class="card" id="card-process" hidden>
+            <h2>MCC 进程 <span class="hint">本插件托管模式</span></h2>
+            <div class="row">
+              <button id="btn-proc-start" class="primary">启动</button>
+              <button id="btn-proc-stop" class="danger">停止</button>
+              <button id="btn-proc-restart">重启</button>
+              <span id="proc-state" style="color: var(--muted); font-size: 12px"></span>
+            </div>
+            <div class="log" id="proc-log"><span style="color: var(--muted)">暂无日志</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="toast"></div>

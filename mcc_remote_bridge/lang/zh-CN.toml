@@ -1,0 +1,5 @@
+[bridge]
+description = "查看远程桥接服务状态。"
+reply = "远程桥接 {0}：{1}"
+not_running = "远程桥接未运行：{0}"
+settings_help = "设置项：Port、BindHost、AuthToken、MaxLogLines、StatusIntervalMs、AllowNonLoopback。"

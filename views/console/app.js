@@ -1,0 +1,496 @@
+// MCC 控制台视图。经 AstrBotPluginView bridge 调用插件后端 API：
+//   GET  status        -> {status, ws, process, push_sessions}
+//   GET  inventory     -> {held_slot, slots:[...]}
+//   GET  chatlog       -> {lines:[...]}
+//   GET  process_logs  -> {lines:[...]}
+//   GET  events        -> SSE 流(桥接事件原样转发)
+//   POST chat/command/host/connect/disconnect/action/process
+
+const bridge = window.AstrBotPluginView;
+const $ = (id) => document.getElementById(id);
+
+const state = {
+  sneak: false,
+  sprint: false,
+  sseId: null,
+  statusSeq: 0,
+  lastStatus: null,
+};
+
+function toast(text, kind = "") {
+  const box = document.createElement("div");
+  box.className = `item ${kind}`;
+  box.textContent = text;
+  $("toast").appendChild(box);
+  setTimeout(() => box.remove(), 4200);
+}
+
+async function apiGet(path, params) {
+  try {
+    return await bridge.apiGet(path, params);
+  } catch (e) {
+    toast(`请求失败: ${e.message}`, "err");
+    throw e;
+  }
+}
+
+async function apiPost(path, body) {
+  try {
+    return await bridge.apiPost(path, body || {});
+  } catch (e) {
+    toast(`操作失败: ${e.message}`, "err");
+    throw e;
+  }
+}
+
+// ================= 状态渲染 =================
+
+function fmtNum(v, digits = 1) {
+  return typeof v === "number" ? v.toFixed(digits) : "-";
+}
+
+function renderStatus(data) {
+  const st = data.status || {};
+  const wsOn = !!data.ws;
+  const sessionOn = !!st.connected;
+
+  const wsBadge = $("badge-ws");
+  wsBadge.textContent = wsOn ? "桥接已连接" : "桥接未连接";
+  wsBadge.className = `badge ${wsOn ? "on" : "off"}`;
+
+  const sessBadge = $("badge-session");
+  sessBadge.textContent = sessionOn ? `游戏会话: ${st.username || "在线"}` : "未进入服务器";
+  sessBadge.className = `badge ${sessionOn ? "on" : "warn"}`;
+
+  // 进程卡只在托管模式下展示
+  const proc = data.process || {};
+  const card = $("card-process");
+  if (proc.managed) {
+    card.hidden = false;
+    const badge = $("badge-process");
+    badge.hidden = false;
+    badge.textContent = proc.running ? "MCC 运行中" : "MCC 已停止";
+    badge.className = `badge ${proc.running ? "on" : "off"}`;
+    $("proc-state").textContent = proc.running
+      ? `运行中（自 ${new Date(proc.started_at || 0).toLocaleTimeString()}）`
+      : "未运行";
+    $("btn-proc-start").disabled = proc.running;
+    $("btn-proc-stop").disabled = !proc.running;
+  } else {
+    card.hidden = true;
+    $("badge-process").hidden = true;
+  }
+
+  $("status-updated").textContent = `更新于 ${new Date().toLocaleTimeString()}`;
+
+  if (!sessionOn) {
+    $("offline-hint").style.display = "";
+    $("status-body").style.display = "none";
+    if (st.disconnect_reason) {
+      $("offline-hint").querySelector(".v").textContent = `未连接。上次断开原因: ${st.disconnect_reason}`;
+    } else {
+      $("offline-hint").querySelector(".v").textContent =
+        "当前未连接服务器。可在下方「连接」输入服务器名或 host:port 连接。";
+    }
+    renderPlayers([]);
+    return;
+  }
+
+  $("offline-hint").style.display = "none";
+  $("status-body").style.display = "";
+
+  const self = st.self || {};
+  const server = st.server || {};
+  const pos = self.position || {};
+
+  $("bar-hp").style.width = `${(Number(self.health) || 0) * 5}%`;
+  $("txt-hp").textContent = `${fmtNum(self.health)}/20`;
+  $("bar-food").style.width = `${(Number(self.food) || 0) * 5}%`;
+  $("txt-food").textContent = `${self.food ?? "-"}/20`;
+  const xpPct = Math.round((Number(self.xp_progress) || 0) * 100);
+  $("bar-xp").style.width = `${xpPct}%`;
+  $("txt-xp").textContent = `Lv.${self.xp_level ?? "-"}`;
+  $("gamemode").textContent = self.gamemode || "-";
+
+  $("st-username").textContent = st.username || "-";
+  $("st-server").textContent = server.host
+    ? `${server.host}:${server.port}（${server.version || "?"}${server.brand ? " / " + server.brand : ""}）`
+    : "-";
+  $("st-pos").textContent = `${fmtNum(pos.x)}, ${fmtNum(pos.y)}, ${fmtNum(pos.z)}`;
+  $("st-dim").textContent = self.dimension || "-";
+  $("st-look").textContent = `yaw ${fmtNum(self.yaw)} / pitch ${fmtNum(self.pitch)}`;
+  const flags = [];
+  flags.push(self.on_ground ? "在地面" : "在空中");
+  if (self.has_spawned === false) flags.push("未出生");
+  $("st-flags").textContent = flags.join("，");
+  $("st-latency").textContent = server.latency_ms != null ? `${server.latency_ms}ms / ${server.tps ?? "?"}` : "-";
+  const players = st.players || [];
+  $("st-players-count").textContent = `${players.length} 人`;
+  renderPlayers(players);
+}
+
+function renderPlayers(players) {
+  const list = $("player-list");
+  list.innerHTML = "";
+  if (!players.length) return;
+  for (const p of players.slice(0, 50)) {
+    const li = document.createElement("li");
+    const name = document.createElement("span");
+    name.textContent = `${p.name || "?"}${p.gamemode ? "（" + p.gamemode + "）" : ""}`;
+    const lat = document.createElement("span");
+    lat.className = "lat";
+    lat.textContent = p.latency != null ? `${p.latency}ms` : "";
+    li.appendChild(name);
+    li.appendChild(lat);
+    list.appendChild(li);
+  }
+}
+
+// ================= 背包 =================
+
+const HOTBAR_COUNT = 9;
+
+function renderHotbar(heldSlot) {
+  const bar = $("hotbar");
+  bar.innerHTML = "";
+  for (let i = 0; i < HOTBAR_COUNT; i++) {
+    const btn = document.createElement("button");
+    btn.textContent = String(i + 1);
+    if (i === heldSlot) btn.classList.add("active");
+    btn.addEventListener("click", async () => {
+      await apiPost("action", { action: "slot", params: { slot: i } });
+      toast(`已切换到快捷栏 ${i + 1}`, "ok");
+      renderHotbar(i);
+    });
+    bar.appendChild(btn);
+  }
+}
+
+function renderInventory(inv) {
+  const chips = $("inv-chips");
+  chips.innerHTML = "";
+  const slots = (inv && inv.slots) || [];
+  const items = slots.filter((s) => s && s.item);
+  if (!items.length) {
+    chips.innerHTML = '<span style="color: var(--muted)">背包是空的（或未连接服务器）</span>';
+  } else {
+    for (const s of items) {
+      const chip = document.createElement("span");
+      chip.className = "inv-chip";
+      chip.title = `${s.item}${s.name ? " · " + s.name : ""}`;
+      const name = document.createElement("span");
+      name.textContent = (s.name || s.item.replace("minecraft:", "")) + (s.slot === inv.held_slot ? " [手持]" : "");
+      const cnt = document.createElement("span");
+      cnt.className = "cnt";
+      cnt.textContent = `×${s.count}`;
+      chip.appendChild(name);
+      chip.appendChild(cnt);
+      if (s.max_damage && s.damage) {
+        const dur = document.createElement("span");
+        dur.className = "dur";
+        dur.textContent = `${s.max_damage - s.damage}/${s.max_damage}`;
+        chip.appendChild(dur);
+      }
+      chips.appendChild(chip);
+    }
+  }
+  renderHotbar(inv && inv.held_slot != null ? inv.held_slot : 0);
+}
+
+// ================= 聊天与事件 =================
+
+function esc(text) {
+  return String(text ?? "").replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  })[c]);
+}
+
+function renderChat(lines) {
+  const box = $("chat-log");
+  if (!lines || !lines.length) {
+    box.innerHTML = '<span class="placeholder" style="color: var(--muted)">暂无聊天记录</span>';
+    return;
+  }
+  box.innerHTML = lines
+    .map((l) => {
+      const t = l.ts ? new Date(l.ts).toLocaleTimeString() : "";
+      const kind = l.kind === "System" ? "sys" : "chat";
+      return `<div class="${kind}"><span class="t">${t}</span>${esc(l.text)}</div>`;
+    })
+    .join("");
+  box.scrollTop = box.scrollHeight;
+}
+
+function pushChatLine(line) {
+  const box = $("chat-log");
+  if (box.querySelector(".placeholder")) box.innerHTML = "";
+  const div = document.createElement("div");
+  div.className = line.kind === "System" ? "sys" : "chat";
+  const t = document.createElement("span");
+  t.className = "t";
+  t.textContent = new Date(line.ts || Date.now()).toLocaleTimeString();
+  div.appendChild(t);
+  div.appendChild(document.createTextNode(line.text || ""));
+  box.appendChild(div);
+  while (box.childElementCount > 200) box.removeChild(box.firstChild);
+  box.scrollTop = box.scrollHeight;
+}
+
+function fmtEvent(ev) {
+  const t = ev.ts ? new Date(ev.ts).toLocaleTimeString() : "";
+  let text = ev.type;
+  if (ev.type === "session_ended") text = `离开服务器${ev.reason ? "（" + ev.reason + "）" : ""}`;
+  else if (ev.type === "session_started") text = `进入服务器${ev.username ? "（" + ev.username + "）" : ""}`;
+  else if (ev.type === "client_status") text = `MCC 状态 → ${ev.status}`;
+  else if (ev.type === "gamemode") text = `游戏模式 → ${ev.gamemode}`;
+  else if (ev.type === "death") text = "机器人死亡了";
+  else if (ev.type === "respawned") text = "机器人重生了";
+  return { t, text };
+}
+
+function pushEvent(ev) {
+  const list = $("event-list");
+  const li = document.createElement("li");
+  const info = fmtEvent(ev);
+  const time = document.createElement("time");
+  time.textContent = info.t;
+  li.appendChild(time);
+  li.appendChild(document.createTextNode(info.text));
+  list.appendChild(li);
+  while (list.childElementCount > 100) list.removeChild(list.firstChild);
+  list.scrollTop = list.scrollHeight;
+}
+
+function renderProcessLogs(lines) {
+  const box = $("proc-log");
+  if (!lines || !lines.length) {
+    box.innerHTML = '<span style="color: var(--muted)">暂无日志</span>';
+    return;
+  }
+  box.innerHTML = lines
+    .map((l) => `<div class="${l.kind === "system" ? "sys" : "mcc"}">${esc(l.text)}</div>`)
+    .join("");
+  box.scrollTop = box.scrollHeight;
+}
+
+// ================= 操作 =================
+
+function readVec(prefix) {
+  const x = $(`${prefix}-x`).value;
+  const y = $(`${prefix}-y`).value;
+  const z = $(`${prefix}-z`).value;
+  if (x === "" || y === "" || z === "") {
+    toast("请填写完整坐标", "err");
+    return null;
+  }
+  return { x: Number(x), y: Number(y), z: Number(z) };
+}
+
+function bindAction(buttonId, makeRequest) {
+  $(buttonId).addEventListener("click", async () => {
+    const btn = $(buttonId);
+    btn.disabled = true;
+    try {
+      await makeRequest();
+    } finally {
+      btn.disabled = false;
+    }
+  });
+}
+
+function bindUi() {
+  bindAction("btn-connect", async () => {
+    const r = await apiPost("connect", { server: $("in-server").value.trim() });
+    const msg = r.result && r.result.message ? r.result.message : "已发起连接";
+    toast(msg, "ok");
+  });
+  bindAction("btn-disconnect", async () => {
+    await apiPost("disconnect");
+    toast("已断开连接", "ok");
+  });
+  bindAction("btn-respawn", async () => {
+    await apiPost("action", { action: "respawn" });
+    toast("已请求重生", "ok");
+  });
+  bindAction("btn-look", async () => {
+    const v = readVec("look");
+    if (!v) return;
+    await apiPost("action", { action: "look", params: v });
+    toast("已转向目标点", "ok");
+  });
+  bindAction("btn-nav", async () => {
+    const v = readVec("nav");
+    if (!v) return;
+    await apiPost("action", { action: "nav", params: { ...v, range: 1 } });
+    toast("正在寻路…", "ok");
+  });
+  bindAction("btn-move", async () => {
+    const v = readVec("nav");
+    if (!v) return;
+    await apiPost("action", { action: "move", params: v });
+    toast("开始直线移动", "ok");
+  });
+  bindAction("btn-dig", async () => {
+    const v = readVec("dig");
+    if (!v) return;
+    await apiPost("action", { action: "dig", params: v });
+    toast("挖掘完成（或已尝试）", "ok");
+  });
+  bindAction("btn-use", async () => {
+    const v = readVec("use");
+    if (!v) return;
+    await apiPost("action", { action: "use", params: v });
+    toast("已使用/放置", "ok");
+  });
+  bindAction("btn-attack", async () => {
+    const radius = Number($("atk-radius").value) || 4;
+    await apiPost("action", { action: "attack", params: { radius } });
+    toast("已攻击附近目标", "ok");
+  });
+  bindAction("btn-swing", async () => {
+    await apiPost("action", { action: "swing" });
+    toast("已挥手", "ok");
+  });
+  bindAction("btn-sneak", async () => {
+    state.sneak = !state.sneak;
+    await apiPost("action", { action: "sneak", params: { on: state.sneak } });
+    $("btn-sneak").textContent = `潜行: ${state.sneak ? "开" : "关"}`;
+  });
+  bindAction("btn-sprint", async () => {
+    state.sprint = !state.sprint;
+    await apiPost("action", { action: "sprint", params: { on: state.sprint } });
+    $("btn-sprint").textContent = `疾跑: ${state.sprint ? "开" : "关"}`;
+  });
+  bindAction("btn-refresh-inv", async () => {
+    renderInventory(await apiGet("inventory"));
+    toast("背包已刷新", "ok");
+  });
+
+  const sendOnEnter = (inputId, buttonId) => {
+    $(inputId).addEventListener("keydown", (e) => {
+      if (e.key === "Enter") $(buttonId).click();
+    });
+  };
+
+  bindAction("btn-chat", async () => {
+    const message = $("in-chat").value.trim();
+    if (!message) return;
+    await apiPost("chat", { message });
+    $("in-chat").value = "";
+    toast("已发送", "ok");
+  });
+  bindAction("btn-cmd", async () => {
+    const command = $("in-cmd").value.trim();
+    if (!command) return;
+    await apiPost("command", { command });
+    $("in-cmd").value = "";
+    toast("命令已执行", "ok");
+  });
+  bindAction("btn-host", async () => {
+    const input = $("in-host").value.trim();
+    if (!input) return;
+    const r = await apiPost("host", { input });
+    const res = r.result || {};
+    toast(`MCC: ${res.action || ""}${res.message ? " · " + res.message : ""}`, res.status === "Failure" ? "err" : "ok");
+    $("in-host").value = "";
+  });
+  sendOnEnter("in-chat", "btn-chat");
+  sendOnEnter("in-cmd", "btn-cmd");
+  sendOnEnter("in-host", "btn-host");
+
+  bindAction("btn-proc-start", async () => {
+    const r = await apiPost("process", { action: "start" });
+    toast(r.ok ? `MCC 已启动 (pid ${r.pid})` : r.error || "启动失败", r.ok ? "ok" : "err");
+  });
+  bindAction("btn-proc-stop", async () => {
+    const r = await apiPost("process", { action: "stop" });
+    toast(r.ok ? "MCC 已停止" : r.error || "停止失败", r.ok ? "ok" : "err");
+  });
+  bindAction("btn-proc-restart", async () => {
+    const r = await apiPost("process", { action: "restart" });
+    toast(r.ok ? "MCC 已重启" : r.error || "重启失败", r.ok ? "ok" : "err");
+  });
+}
+
+// ================= SSE =================
+
+async function startSse() {
+  if (!bridge.subscribeSSE) return;
+  try {
+    state.sseId = await bridge.subscribeSSE(
+      "events",
+      {
+        onMessage(event) {
+          const data = event.parsed;
+          if (!data || typeof data !== "object") return;
+          if (data.type === "status") {
+            renderStatus({ status: data, ws: true, process: procStateCache || {} });
+          } else if (data.type === "chat") {
+            pushChatLine(data);
+          } else if (data.type !== "hello") {
+            pushEvent(data);
+          }
+        },
+        onError() {
+          const badge = $("badge-ws");
+          badge.textContent = "SSE 中断，重连中…";
+          badge.className = "badge warn";
+        },
+      },
+    );
+  } catch (e) {
+    console.warn("SSE subscribe failed", e);
+  }
+}
+
+// ================= 初始化 =================
+
+let procStateCache = {};
+
+// SSE 只推桥接事件；进程状态随 REST 轮询轻刷新。
+async function pollOnce() {
+  const data = await apiGet("status");
+  procStateCache = data.process || {};
+  renderStatus(data);
+  renderProcessLogs((await apiGet("process_logs", { limit: 80 })).lines || []);
+}
+
+async function init() {
+  await bridge.ready();
+  bindUi();
+  renderHotbar(0);
+
+  // 首次全量加载
+  try {
+    const data = await apiGet("status");
+    procStateCache = data.process || {};
+    renderStatus(data);
+    renderChat((await apiGet("chatlog", { limit: 50 })).lines || []);
+    renderInventory(await apiGet("inventory"));
+    renderProcessLogs((await apiGet("process_logs", { limit: 80 })).lines || []);
+  } catch (e) {
+    // apiGet 已 toast；保持界面可用
+  }
+
+  await startSse();
+
+  // 低频兜底轮询：SSE 断线时也能恢复
+  setInterval(async () => {
+    try {
+      const data = await apiGet("status");
+      procStateCache = data.process || {};
+      renderStatus(data);
+    } catch (e) {
+      /* 网络抖动忽略 */
+    }
+  }, 8000);
+
+  // 背包 20 秒刷新一次（游戏内变化时点「刷新背包」立即更新）
+  setInterval(async () => {
+    try {
+      renderInventory(await apiGet("inventory"));
+    } catch (e) { /* ignore */ }
+  }, 20000);
+}
+
+init().catch((e) => console.error(e));

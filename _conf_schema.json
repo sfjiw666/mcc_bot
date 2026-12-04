@@ -1,0 +1,76 @@
+{
+  "bridge_host": {
+    "description": "MCC 桥接地址",
+    "type": "string",
+    "default": "127.0.0.1",
+    "hint": "mcc-remote-bridge 插件监听的地址（对应其 BindHost 设置）"
+  },
+  "bridge_port": {
+    "description": "MCC 桥接端口",
+    "type": "int",
+    "default": 8765,
+    "hint": "mcc-remote-bridge 插件监听的端口（对应其 Port 设置）"
+  },
+  "bridge_token": {
+    "description": "桥接鉴权 Token",
+    "type": "string",
+    "default": "",
+    "secret": true,
+    "hint": "与 MCC 插件 settings.toml 中的 AuthToken 保持一致；留空表示本机无鉴权"
+  },
+  "manage_mcc_process": {
+    "description": "由本插件托管 MCC 进程",
+    "type": "bool",
+    "default": false,
+    "hint": "开启后可在 WebUI/指令里启动、停止、重启 MCC 本体；不开则只连接已运行的 MCC"
+  },
+  "mcc_exe_path": {
+    "description": "MCC 可执行文件路径",
+    "type": "string",
+    "default": "",
+    "hint": "例如 E:/mc_bot/runtime/mcc/Mcc.Cli.exe（托管模式需要）"
+  },
+  "mcc_config_dir": {
+    "description": "MCC 配置目录",
+    "type": "string",
+    "default": "",
+    "hint": "MCC 的 --configurations 目录，例如 E:/mc_bot/runtime/data/configurations（托管模式需要）"
+  },
+  "push_chat": {
+    "description": "推送游戏聊天到订阅会话",
+    "type": "bool",
+    "default": false,
+    "hint": "开启后游戏内聊天会实时推送到推送会话"
+  },
+  "push_death": {
+    "description": "推送死亡/重生事件",
+    "type": "bool",
+    "default": true
+  },
+  "push_session": {
+    "description": "推送连接状态变化",
+    "type": "bool",
+    "default": true,
+    "hint": "进入/离开服务器、断线等事件推送到订阅会话"
+  },
+  "push_umos": {
+    "description": "推送会话",
+    "type": "list",
+    "default": [],
+    "_special": "umo",
+    "hint": "游戏事件要推送到的群聊/私聊会话，可用 /mc bind 快速添加当前会话"
+  },
+  "extra_admins": {
+    "description": "额外管理员",
+    "type": "list",
+    "default": [],
+    "_special": "sender_id",
+    "hint": "除 AstrBot 管理员外，允许使用敏感操作(/mc cmd、连接管理等)的用户 ID"
+  },
+  "request_timeout": {
+    "description": "桥接请求超时(秒)",
+    "type": "float",
+    "default": 30.0,
+    "hint": "寻路等长操作的等待上限"
+  }
+}
