@@ -90,6 +90,7 @@ class MCBotPlugin(Star):
         self._started = False
         self._manual_stop = False
         self._ws_down_count = 0
+        self._external_mcc = False
         self._watchdog_task: asyncio.Task | None = None
         # 微软正版设备码状态: idle -> pending(展示设备码) -> ok(已缓存令牌)
         self.msa: dict = {"state": "idle", "url": None, "code": None, "updated_at": None}
@@ -215,11 +216,13 @@ class MCBotPlugin(Star):
             return
         self._started = True
 
-        # 1) 外部 MCC 已经在跑：直接使用现有实例。
+        # 1) 外部 MCC 已经在跑：直接使用现有实例，同时准备托管能力。
         try:
             await self.bridge.probe(timeout=3.0)
             logger.info("检测到已在运行的 MCC 桥接，直接使用现有实例")
+            self._external_mcc = True
             await self.bridge.start()
+            asyncio.create_task(self._adopt_or_prepare())
             return
         except Exception:
             pass
@@ -235,6 +238,26 @@ class MCBotPlugin(Star):
         # 4) 全自动模式：下载 MCC、装桥接插件、启动并桥接。
         if bool(self.config.get("auto_setup_mcc", True)):
             asyncio.create_task(self._auto_setup_and_start())
+
+    async def _adopt_or_prepare(self) -> None:
+        """外部 MCC 场景下也备好托管能力：确保运行时就绪并接管进程管理。
+
+        运行时缺失(尚未下载)时静默跳过——用户点「启动」或看门狗会走完整自动流程。
+        """
+        try:
+            setup = self._make_setup()
+            paths = await setup.ensure_ready()
+        except Exception as exc:
+            logger.debug(f"MCC 运行时延迟准备: {type(exc).__name__}: {exc}")
+            return
+        if not self.process_mgr.is_configured():
+            self.process_mgr = MCCProcessManager(
+                exe_path=paths["exe_path"],
+                config_dir=paths["config_dir"],
+                logger=logger,
+            )
+            self._wire_process_mgr(self.process_mgr)
+            logger.info("MCC 托管能力已就绪（当前为外部实例，可通过控制台停止/重启）")
 
     async def _start_managed_process(self) -> None:
         if self.process_mgr.is_running():
@@ -852,17 +875,27 @@ class MCBotPlugin(Star):
                 "client_status": "BridgeUnreachable",
                 "error": str(exc),
             }
+        owned_running = self.process_mgr.is_running()
+        external = False
+        if not owned_running:
+            try:
+                await self.bridge.probe(timeout=2.0)
+                external = True
+                self._external_mcc = True
+            except Exception:
+                external = False
         return json_response(
             {
                 "status": status,
                 "ws": self.bridge.ws_connected,
                 "process": {
-                    "managed": self.process_mgr.is_configured()
-                    and (
-                        bool(self.config.get("manage_mcc_process"))
-                        or bool(self.config.get("auto_setup_mcc", True))
+                    "managed": (
+                        bool(self.config.get("auto_setup_mcc", True))
+                        or bool(self.config.get("manage_mcc_process"))
+                        or self.process_mgr.is_configured()
                     ),
-                    "running": self.process_mgr.is_running(),
+                    "running": owned_running,
+                    "external": external,
                     "started_at": self.process_mgr.started_at,
                 },
                 "push_sessions": list(self.config.get("push_umos") or []),
@@ -960,20 +993,67 @@ class MCBotPlugin(Star):
             return error_response(str(exc), status_code=502)
 
     async def api_process(self):
+        """MCC 进程控制。对外部实例(非本插件启动)通过桥接 /exit 优雅退出。"""
         payload = await request.json(default={})
         action = str(payload.get("action") or "").strip()
+        owned_running = self.process_mgr.is_running()
+        external_alive = False
+        if not owned_running:
+            try:
+                await self.bridge.probe(timeout=2.0)
+                external_alive = True
+            except Exception:
+                external_alive = False
+
         if action == "start":
+            if owned_running:
+                return json_response({"ok": False, "error": "MCC 已在运行"})
+            if external_alive:
+                return json_response({"ok": False, "error": "MCC 已在运行（外部实例）"})
+            if not self.process_mgr.is_configured() and bool(self.config.get("auto_setup_mcc", True)):
+                asyncio.create_task(self._auto_setup_and_start())
+                return json_response({"ok": True, "pid": None, "message": "正在自动下载并启动 MCC（首次需要联网下载）"})
             result = await self.process_mgr.start()
-        elif action == "stop":
-            self._manual_stop = True
-            result = await self.process_mgr.stop()
-        elif action == "restart":
-            result = await self.process_mgr.restart()
             if result.get("ok"):
                 self._manual_stop = False
-        else:
-            return error_response("action must be start|stop|restart", status_code=400)
-        return json_response(result)
+            return json_response(result)
+        if action == "stop":
+            if owned_running:
+                self._manual_stop = True
+                result = await self.process_mgr.stop()
+                return json_response(result)
+            if external_alive:
+                self._manual_stop = True
+                try:
+                    await self.bridge.host_command("/exit")
+                    return json_response({"ok": True, "message": "已向外部 MCC 发送退出命令"})
+                except BridgeError as exc:
+                    return error_response(str(exc), status_code=502)
+            return json_response({"ok": False, "error": "MCC 未在运行"})
+        if action == "restart":
+            if owned_running:
+                self._manual_stop = True
+                await self.process_mgr.stop()
+                self._manual_stop = False
+                result = await self.process_mgr.start()
+                if result.get("ok"):
+                    asyncio.create_task(self._kick_bridge_after_mcc_start())
+                return json_response(result)
+            if external_alive:
+                try:
+                    await self.bridge.host_command("/exit")
+                except BridgeError as exc:
+                    return error_response(str(exc), status_code=502)
+                await asyncio.sleep(4)
+                if not self.process_mgr.is_configured() and bool(self.config.get("auto_setup_mcc", True)):
+                    asyncio.create_task(self._auto_setup_and_start())
+                    return json_response({"ok": True, "pid": None, "message": "外部 MCC 已退出，正在自动下载并启动"})
+                result = await self.process_mgr.start()
+                if result.get("ok"):
+                    asyncio.create_task(self._kick_bridge_after_mcc_start())
+                return json_response(result)
+            return json_response({"ok": False, "error": "MCC 未在运行，可直接点启动"})
+        return error_response("action must be start|stop|restart", status_code=400)
 
     async def api_process_logs(self):
         limit = request.query.get("limit", 80, type=int)
@@ -1011,11 +1091,21 @@ class MCBotPlugin(Star):
         self.msa = {"state": "idle", "url": None, "code": None, "updated_at": None}
 
         restarted = False
-        if self.process_mgr.is_configured():
+        message = None
+        owned_running = self.process_mgr.is_running()
+        if owned_running:
             await self.process_mgr.restart()
             restarted = True
-            if bool(self.config.get("auto_connect")):
-                server = str(self.config.get("mc_server_address") or "").strip()
-                if server:
-                    asyncio.create_task(self._auto_connect_when_ready(server))
-        return json_response({"ok": True, "kind": kind, "username": username, "restarted": restarted})
+            asyncio.create_task(self._kick_bridge_after_mcc_start())
+        else:
+            # MCC 未在运行：自动模式下直接拉起（含首次下载场景）。
+            if bool(self.config.get("auto_setup_mcc", True)) or self.process_mgr.is_configured():
+                asyncio.create_task(self._auto_setup_and_start())
+                message = "正在启动 MCC 以应用新登录方式"
+            else:
+                message = "MCC 未由插件托管，重启 MCC 后生效"
+        if restarted and bool(self.config.get("auto_connect")):
+            server = str(self.config.get("mc_server_address") or "").strip()
+            if server:
+                asyncio.create_task(self._auto_connect_when_ready(server))
+        return json_response({"ok": True, "kind": kind, "username": username, "restarted": restarted, "message": message})

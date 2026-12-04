@@ -62,24 +62,23 @@ function renderStatus(data) {
   sessBadge.textContent = sessionOn ? `游戏会话: ${st.username || "在线"}` : "未进入服务器";
   sessBadge.className = `badge ${sessionOn ? "on" : "warn"}`;
 
-  // 进程卡只在托管模式下展示
+  // 进程卡固定显示，随时可启动/停止/重启
   const proc = data.process || {};
   const card = $("card-process");
-  if (proc.managed) {
-    card.hidden = false;
-    const badge = $("badge-process");
-    badge.hidden = false;
-    badge.textContent = proc.running ? "MCC 运行中" : "MCC 已停止";
-    badge.className = `badge ${proc.running ? "on" : "off"}`;
-    $("proc-state").textContent = proc.running
-      ? `运行中（自 ${new Date(proc.started_at || 0).toLocaleTimeString()}）`
+  card.hidden = false;
+  const running = !!proc.running || proc.external === true;
+  const badge = $("badge-process");
+  badge.hidden = false;
+  badge.textContent = running ? "MCC 运行中" : "MCC 已停止";
+  badge.className = `badge ${running ? "on" : "off"}`;
+  $("proc-state").textContent = proc.running
+    ? `运行中（自 ${new Date(proc.started_at || 0).toLocaleTimeString()}）`
+    : proc.external
+      ? "运行中（外部实例）"
       : "未运行";
-    $("btn-proc-start").disabled = proc.running;
-    $("btn-proc-stop").disabled = !proc.running;
-  } else {
-    card.hidden = true;
-    $("badge-process").hidden = true;
-  }
+  $("btn-proc-start").disabled = running;
+  $("btn-proc-stop").disabled = !running;
+  $("btn-proc-restart").disabled = !running;
 
   $("status-updated").textContent = `更新于 ${new Date().toLocaleTimeString()}`;
 
@@ -400,7 +399,8 @@ function bindUi() {
 
   bindAction("btn-proc-start", async () => {
     const r = await apiPost("process", { action: "start" });
-    toast(r.ok ? `MCC 已启动 (pid ${r.pid})` : r.error || "启动失败", r.ok ? "ok" : "err");
+    if (r.ok) toast(r.message || `MCC 已启动${r.pid ? " (pid " + r.pid + ")" : ""}`, "ok");
+    else toast(r.error || "启动失败", "err");
   });
   bindAction("btn-proc-stop", async () => {
     const r = await apiPost("process", { action: "stop" });
