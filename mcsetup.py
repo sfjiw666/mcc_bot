@@ -132,6 +132,7 @@ class MCCAutoSetup:
 
         self._write_configs()
         self._install_bridge_plugin()
+        self._refresh_installed_snapshot()
         return {
             "exe_path": str(exe),
             "config_dir": str(self.config_dir),
@@ -278,3 +279,61 @@ class MCCAutoSetup:
             shutil.rmtree(target, ignore_errors=True)
         shutil.copytree(self.bundled_bridge_dir, target)
         self.log.info(f"MCC auto-setup: 桥接插件已安装到 {target}")
+
+    def _refresh_installed_snapshot(self) -> None:
+        """同步 MCC 实际加载的版本快照（versions/<id>/<ver>/<any>/<sha>/）。
+
+        MCC 的自动发现/编译缓存都锚定安装器生成的快照与 lock；只更新
+        plugins/<id> 目录不会生效。内容不一致时覆盖快照并清除编译缓存，
+        让 MCC 下次启动重新编译新源码。
+        """
+        lock = self.plugins_dir / "plugins.lock.toml"
+        if not lock.exists() or self.bundled_bridge_dir is None:
+            return
+        try:
+            text = lock.read_text(encoding="utf-8")
+        except OSError:
+            return
+        import re as _re
+
+        version_match = _re.search(
+            r"\[\[plugins\]\].*?^version\s*=\s*\"([^\"]+)\"", text, _re.M | _re.S
+        )
+        sha_match = _re.search(r'^source-revision\s*=\s*\"([^\"]+)\"', text, _re.M)
+        if not version_match or not sha_match:
+            return
+        snapshot = (
+            self.plugins_dir / "versions" / BRIDGE_PLUGIN_ID / version_match.group(1) / "any" / sha_match.group(1)
+        )
+        if not snapshot.is_dir():
+            return  # 首次安装路径：lock 尚无快照，交由安装器登记
+
+        bundled_cs = self.bundled_bridge_dir / "RemoteBridge.cs"
+        snapshot_cs = snapshot / "RemoteBridge.cs"
+        if bundled_cs.exists() and snapshot_cs.exists():
+            if _file_digest(bundled_cs) == _file_digest(snapshot_cs):
+                return  # 快照与随插件源码一致，无需刷新
+
+        shutil.rmtree(snapshot, ignore_errors=True)
+        shutil.copytree(self.bundled_bridge_dir, snapshot)
+        cache = self.plugins_dir / "cache" / "source" / BRIDGE_PLUGIN_ID
+        if cache.is_dir():
+            for dll in cache.glob("*.dll"):
+                try:
+                    dll.unlink()
+                except OSError:
+                    pass
+        self.log.info("MCC auto-setup: 桥接插件快照已刷新（下次启动编译新版本）")
+
+
+def _file_digest(path: Path) -> str:
+    import hashlib
+
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(256 * 1024), b""):
+                h.update(chunk)
+    except OSError:
+        return ""
+    return h.hexdigest()

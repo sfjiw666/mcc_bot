@@ -16,7 +16,9 @@ All game traffic goes through the bridge client in ``bridge.py``.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import re
 from pathlib import Path
 
 from astrbot.api import AstrBotConfig, logger
@@ -31,7 +33,19 @@ from .mcsetup import MCCAutoSetup
 from .process import MCCProcessManager
 
 PLUGIN_NAME = "astrbot_plugin_mcc_bot"
+BRIDGE_PLUGIN_DIR = "mcc-remote-bridge"
 PUSH_MAX_CHARS = 1600
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(256 * 1024), b""):
+                h.update(chunk)
+    except OSError:
+        return ""
+    return h.hexdigest()
 
 # Actions the WebUI and chat commands share with the bridge.
 ACTION_SPECS = {
@@ -143,24 +157,86 @@ class MCBotPlugin(Star):
             logger=logger,
         )
         await self._start_managed_process()
-        asyncio.create_task(self._register_bridge_plugin(Path(paths["plugins_dir"])))
+        asyncio.create_task(
+            self._register_bridge_plugin(
+                Path(paths["plugins_dir"]),
+                Path(__file__).parent / "mcc_remote_bridge",
+            )
+        )
 
         server = str(self.config.get("mc_server_address") or "").strip()
         if bool(self.config.get("auto_connect")) and server:
             asyncio.create_task(self._auto_connect_when_ready(server))
 
-    async def _register_bridge_plugin(self, plugins_dir: Path) -> None:
-        """让 MCC 官方安装器登记桥接插件（生成 plugins.lock.toml，自动发现依赖它）。"""
+    async def _register_bridge_plugin(self, plugins_dir: Path, bundled_dir: Path) -> None:
+        """让 MCC 官方安装器登记/刷新桥接插件。
+
+        自动发现依赖安装器生成的 plugins.lock.toml；编译缓存按安装时记录的版本/sha
+        命中，源码或版本更新后必须重装一次才会编译新版本。以附带包的版本号与 lock
+        登记版本比对（MCC 安装器也以版本判断可否覆盖）。
+        """
         lock = plugins_dir / "plugins.lock.toml"
-        if lock.exists():
-            return  # 已登记过，重启时 MCC 会自动发现并加载
+        bundled_version = self._read_plugin_version(bundled_dir / "plugin.toml")
+        lock_version = self._read_lock_version(lock)
+        needs = not lock.exists() or (
+            bundled_version and lock_version and bundled_version != lock_version
+        )
+        if not needs:
+            return
         await asyncio.sleep(4)  # 等 MCC 命令系统就绪
-        target = (plugins_dir / "mcc-remote-bridge").resolve()
+        target = (plugins_dir / BRIDGE_PLUGIN_DIR).resolve()
         ok = self.process_mgr.send_command(f"/plugins install {target.as_posix()} yes")
         if ok:
-            logger.info("已通过 MCC 安装器登记桥接插件（首次启动执行一次）")
+            logger.info("已通过 MCC 安装器登记桥接插件（首次安装执行一次）")
         else:
             logger.warning("无法向 MCC 发送安装命令（进程未就绪或已退出）")
+
+    @staticmethod
+    def _read_plugin_version(manifest: Path) -> str:
+        try:
+            for line in manifest.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if line.startswith("version"):
+                    _, _, value = line.partition("=")
+                    return value.strip().strip('"').strip("'")
+        except OSError:
+            pass
+        return ""
+
+    @staticmethod
+    def _read_lock_version(lock: Path) -> str:
+        try:
+            text = lock.read_text(encoding="utf-8")
+        except OSError:
+            return ""
+        match = re.search(r"\[\[plugins\]\].*?^version\s*=\s*\"([^\"]+)\"", text, re.M | re.S)
+        return match.group(1) if match else ""
+
+    async def _auto_connect_when_ready(self, server: str) -> None:
+        for _ in range(120):
+            try:
+                await self.bridge.probe(timeout=2.0)
+                break
+            except Exception:
+                await asyncio.sleep(1)
+        else:
+            logger.warning("MCC 桥接长时间未就绪，自动连接服务器已取消")
+            return
+        for attempt in range(1, 13):
+            try:
+                result = await self.bridge.connect(server)
+                routing = (result or {}).get("result") or {}
+                if routing.get("action") == "CommandExecuted":
+                    logger.info(f"MCC 已自动连接服务器: {server}")
+                    return
+                logger.info(
+                    f"MCC 自动连接第 {attempt} 次尝试未执行（{routing.get('action')}"
+                    f" {routing.get('status') or ''}），稍后重试"
+                )
+            except BridgeError:
+                pass  # MCC 正在重启或桥接未就绪，继续重试
+            await asyncio.sleep(5)
+        logger.warning("MCC 自动连接服务器多次尝试后仍未成功，可稍后手动 /mc connect")
 
     async def _auto_connect_when_ready(self, server: str) -> None:
         for _ in range(120):

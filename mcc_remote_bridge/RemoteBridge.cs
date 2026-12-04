@@ -34,7 +34,7 @@ using Umpk.Pathfinding.Goals;
 public sealed class RemoteBridge : IPlugin
 {
     private const string PluginId = "mcc-remote-bridge";
-    private const string PluginVersion = "1.0.0";
+    private const string PluginVersion = "1.0.1";
 
     private PluginContext _context = null!;
     private BridgeSettings _settings = new();

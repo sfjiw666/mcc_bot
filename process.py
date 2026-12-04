@@ -82,15 +82,30 @@ class MCCProcessManager:
 
         try:
             creationflags = 0
+            kwargs: dict[str, Any] = {}
             if sys.platform == "win32":
                 creationflags = subprocess.CREATE_NO_WINDOW  # type: ignore[attr-defined]
+            else:
+                # 脱离 AstrBot 的进程组，避免终端信号误伤 MCC。
+                kwargs["start_new_session"] = True
+            env = dict(os.environ)
+            # 精简容器镜像常缺 libicu；.NET 不变全球化可去掉该依赖。
+            env.setdefault("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", "1")
             self._process = subprocess.Popen(
                 [exe, "--configurations", self.config_dir],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 creationflags=creationflags,
+                env=env,
+                **kwargs,
             )
+        except PermissionError as exc:
+            self._process = None
+            return {
+                "ok": False,
+                "error": f"启动 MCC 失败（无执行权限）: {exc}；请在服务器上执行 chmod +x <Mcc.Cli 路径>",
+            }
         except OSError as exc:
             self._process = None
             return {"ok": False, "error": f"启动 MCC 失败: {exc}"}
@@ -98,7 +113,27 @@ class MCCProcessManager:
         self.started_at = time.time()
         self._log_line("system", f"MCC 进程已启动 (pid {self._process.pid})")
         self._reader_task = asyncio.create_task(self._read_output(), name="mcc-log-reader")
+        asyncio.create_task(self._watch_fast_exit(), name="mcc-fast-exit-watch")
         return {"ok": True, "pid": self._process.pid}
+
+    async def _watch_fast_exit(self) -> None:
+        """进程启动后数秒内即退出时，给出常见原因提示（如容器缺系统库）。"""
+        await asyncio.sleep(6)
+        proc = self._process
+        if proc is None or proc.poll() is None:
+            return
+        code = proc.returncode
+        self._log_line(
+            "system",
+            f"MCC 进程启动后立即退出 (exit={code})。常见原因: "
+            "容器/精简系统缺少 .NET 运行库依赖(libicu/libstdc++，可安装或用 "
+            "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1)；CPU 架构与下载包不匹配；"
+            "可查看上方 MCC 输出的具体报错。",
+        )
+        self.log.warning(
+            f"MCC 进程启动后立即退出 (exit={code})，"
+            "常见原因: 缺 libicu/libstdc++ 系统库、架构不匹配；详见进程日志输出"
+        )
 
     async def stop(self, grace_seconds: float = 8.0) -> dict[str, Any]:
         proc = self._process
