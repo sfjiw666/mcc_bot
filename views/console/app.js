@@ -443,6 +443,100 @@ async function startSse() {
   }
 }
 
+// ================= 微软正版登录 =================
+
+let msaPollTimer = null;
+
+async function copyText(text, tip) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast(tip, "ok");
+  } catch (e) {
+    toast("复制失败，请手动选择复制", "err");
+  }
+}
+
+function renderMsa(msa, accountKind, username) {
+  const card = $("card-msa");
+  const state = msa && msa.state;
+  if (!accountKind || accountKind === "offline") {
+    // 离线模式默认收起，但设备码出现时（用户临时切了配置）仍然展示
+    card.hidden = !(state === "pending");
+  } else {
+    card.hidden = false;
+  }
+  $("msa-kind").value = accountKind || "offline";
+  if (!$("msa-username").value) $("msa-username").placeholder = username || "AstrBot";
+
+  const banner = $("msa-banner");
+  const ok = $("msa-ok");
+  if (state === "pending" && msa.url && msa.code) {
+    banner.hidden = false;
+    ok.hidden = true;
+    $("msa-url").textContent = msa.url;
+    $("msa-url").href = msa.url;
+    $("msa-code").textContent = msa.code;
+    $("msa-hint").textContent =
+      "等待授权完成… 授权成功后令牌将以角色名 " +
+      (username || "AstrBot") +
+      " 自动缓存，之后免登录。设备码 15 分钟内有效。";
+  } else if (state === "ok") {
+    banner.hidden = true;
+    ok.hidden = false;
+  } else {
+    banner.hidden = true;
+    ok.hidden = true;
+  }
+}
+
+async function pollMsa() {
+  try {
+    const data = await apiGet("msa");
+    renderMsa(data.msa, data.account_kind, data.username);
+    // 有待授权设备码或微软模式时保持 3 秒轮询；否则降频。
+    const active = (data.msa && data.msa.state === "pending") || data.account_kind === "microsoft";
+    scheduleMsaPoll(active ? 3000 : 8000);
+  } catch (e) {
+    scheduleMsaPoll(8000);
+  }
+}
+
+function scheduleMsaPoll(delay) {
+  if (msaPollTimer) clearTimeout(msaPollTimer);
+  msaPollTimer = setTimeout(pollMsa, delay);
+}
+
+function bindMsaUi() {
+  $("btn-msa-copy-url").addEventListener("click", () => {
+    const url = $("msa-url").textContent.trim();
+    if (url) copyText(url, "链接已复制");
+  });
+  $("btn-msa-copy-code").addEventListener("click", () => {
+    const code = $("msa-code").textContent.trim();
+    if (code && code !== "--------") copyText(code, "代码已复制");
+  });
+  $("btn-msa-apply").addEventListener("click", async () => {
+    const kind = $("msa-kind").value;
+    const username = $("msa-username").value.trim();
+    if (!username) {
+      toast("请填写角色名/账号名", "err");
+      return;
+    }
+    const hint = $("msa-apply-hint");
+    hint.style.display = "";
+    hint.textContent = "正在写入配置并重启 MCC…";
+    try {
+      const r = await apiPost("account", { kind, username });
+      hint.textContent = r.restarted
+        ? "已应用并重启 MCC。"
+        : "已写入配置。MCC 未由插件托管，重启 MCC 后生效。";
+      toast("登录方式已应用", "ok");
+    } catch (e) {
+      hint.textContent = "";
+    }
+  });
+}
+
 // ================= 初始化 =================
 
 let procStateCache = {};
@@ -458,6 +552,7 @@ async function pollOnce() {
 async function init() {
   await bridge.ready();
   bindUi();
+  bindMsaUi();
   renderHotbar(0);
 
   // 首次全量加载
@@ -473,8 +568,7 @@ async function init() {
   }
 
   await startSse();
-
-  // 低频兜底轮询：SSE 断线时也能恢复
+  pollMsa();
   setInterval(async () => {
     try {
       const data = await apiGet("status");

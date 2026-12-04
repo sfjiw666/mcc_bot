@@ -139,6 +139,28 @@ ul.events li { padding: 4px 8px; border-bottom: 1px solid var(--border); }
 ul.events li:last-child { border-bottom: 0; }
 ul.events time { color: var(--muted); font-size: 12px; font-family: var(--mono); margin-right: 8px; }
 
+/* ---- 微软正版登录 ---- */
+.msa-banner {
+  border: 1px solid var(--warn); border-left: 4px solid var(--warn);
+  background: rgba(245, 158, 11, 0.08); border-radius: 8px;
+  padding: 10px 12px; margin-bottom: 10px; font-size: 13px;
+}
+.msa-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
+.msa-code {
+  font-family: var(--mono); font-size: 18px; font-weight: 700; letter-spacing: 2px;
+  color: var(--accent); background: var(--accent-weak); padding: 2px 10px; border-radius: 6px;
+}
+.msa-hint { color: var(--muted); font-size: 12px; }
+.msa-ok {
+  border: 1px solid var(--ok); border-left: 4px solid var(--ok);
+  background: rgba(34, 197, 94, 0.08); border-radius: 8px; padding: 10px 12px;
+  font-size: 13px; margin-bottom: 10px; color: var(--ok);
+}
+select {
+  border: 1px solid var(--border); background: var(--bg); color: var(--text);
+  padding: 6px 10px; border-radius: 8px; font-size: 13px;
+}
+
 /* ---- toast ---- */
 #toast {
   position: fixed; right: 18px; bottom: 18px; z-index: 50; display: flex; flex-direction: column; gap: 8px;
@@ -244,6 +266,34 @@ ul.events time { color: var(--muted); font-size: 12px; font-family: var(--mono);
 
         <!-- ============ 右列 ============ -->
         <div>
+          <div class="card" id="card-msa" hidden>
+            <h2>微软正版登录 <span class="hint">设备码授权 · 令牌自动缓存</span></h2>
+            <div id="msa-body">
+              <div class="msa-banner" id="msa-banner" hidden>
+                <div class="msa-line">第 1 步：浏览器打开
+                  <a id="msa-url" href="#" target="_blank" rel="noopener">microsoft.com/link</a>
+                  <button id="btn-msa-copy-url" class="small">复制链接</button>
+                </div>
+                <div class="msa-line">第 2 步：输入代码
+                  <code id="msa-code" class="msa-code">--------</code>
+                  <button id="btn-msa-copy-code" class="small">复制代码</button>
+                </div>
+                <div class="msa-hint" id="msa-hint">等待授权完成… 授权成功后令牌将以角色名自动缓存，之后免登录。</div>
+              </div>
+              <div class="msa-ok" id="msa-ok" hidden>登录成功，认证令牌已缓存（下次启动免登录）。</div>
+              <div class="row">
+                <label>登录方式</label>
+                <select id="msa-kind">
+                  <option value="offline">离线模式</option>
+                  <option value="microsoft">微软正版</option>
+                </select>
+                <input type="text" id="msa-username" placeholder="角色名/账号名" style="width: 150px" />
+                <button id="btn-msa-apply" class="primary">应用并重启 MCC</button>
+              </div>
+              <div class="msa-hint" id="msa-apply-hint" style="display:none"></div>
+            </div>
+          </div>
+
           <div class="card">
             <h2>游戏聊天 / 命令</h2>
             <div class="row">
@@ -727,6 +777,100 @@ async function startSse() {
   }
 }
 
+// ================= 微软正版登录 =================
+
+let msaPollTimer = null;
+
+async function copyText(text, tip) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast(tip, "ok");
+  } catch (e) {
+    toast("复制失败，请手动选择复制", "err");
+  }
+}
+
+function renderMsa(msa, accountKind, username) {
+  const card = $("card-msa");
+  const state = msa && msa.state;
+  if (!accountKind || accountKind === "offline") {
+    // 离线模式默认收起，但设备码出现时（用户临时切了配置）仍然展示
+    card.hidden = !(state === "pending");
+  } else {
+    card.hidden = false;
+  }
+  $("msa-kind").value = accountKind || "offline";
+  if (!$("msa-username").value) $("msa-username").placeholder = username || "AstrBot";
+
+  const banner = $("msa-banner");
+  const ok = $("msa-ok");
+  if (state === "pending" && msa.url && msa.code) {
+    banner.hidden = false;
+    ok.hidden = true;
+    $("msa-url").textContent = msa.url;
+    $("msa-url").href = msa.url;
+    $("msa-code").textContent = msa.code;
+    $("msa-hint").textContent =
+      "等待授权完成… 授权成功后令牌将以角色名 " +
+      (username || "AstrBot") +
+      " 自动缓存，之后免登录。设备码 15 分钟内有效。";
+  } else if (state === "ok") {
+    banner.hidden = true;
+    ok.hidden = false;
+  } else {
+    banner.hidden = true;
+    ok.hidden = true;
+  }
+}
+
+async function pollMsa() {
+  try {
+    const data = await apiGet("msa");
+    renderMsa(data.msa, data.account_kind, data.username);
+    // 有待授权设备码或微软模式时保持 3 秒轮询；否则降频。
+    const active = (data.msa && data.msa.state === "pending") || data.account_kind === "microsoft";
+    scheduleMsaPoll(active ? 3000 : 8000);
+  } catch (e) {
+    scheduleMsaPoll(8000);
+  }
+}
+
+function scheduleMsaPoll(delay) {
+  if (msaPollTimer) clearTimeout(msaPollTimer);
+  msaPollTimer = setTimeout(pollMsa, delay);
+}
+
+function bindMsaUi() {
+  $("btn-msa-copy-url").addEventListener("click", () => {
+    const url = $("msa-url").textContent.trim();
+    if (url) copyText(url, "链接已复制");
+  });
+  $("btn-msa-copy-code").addEventListener("click", () => {
+    const code = $("msa-code").textContent.trim();
+    if (code && code !== "--------") copyText(code, "代码已复制");
+  });
+  $("btn-msa-apply").addEventListener("click", async () => {
+    const kind = $("msa-kind").value;
+    const username = $("msa-username").value.trim();
+    if (!username) {
+      toast("请填写角色名/账号名", "err");
+      return;
+    }
+    const hint = $("msa-apply-hint");
+    hint.style.display = "";
+    hint.textContent = "正在写入配置并重启 MCC…";
+    try {
+      const r = await apiPost("account", { kind, username });
+      hint.textContent = r.restarted
+        ? "已应用并重启 MCC。"
+        : "已写入配置。MCC 未由插件托管，重启 MCC 后生效。";
+      toast("登录方式已应用", "ok");
+    } catch (e) {
+      hint.textContent = "";
+    }
+  });
+}
+
 // ================= 初始化 =================
 
 let procStateCache = {};
@@ -742,6 +886,7 @@ async function pollOnce() {
 async function init() {
   await bridge.ready();
   bindUi();
+  bindMsaUi();
   renderHotbar(0);
 
   // 首次全量加载
@@ -757,8 +902,7 @@ async function init() {
   }
 
   await startSse();
-
-  // 低频兜底轮询：SSE 断线时也能恢复
+  pollMsa();
   setInterval(async () => {
     try {
       const data = await apiGet("status");

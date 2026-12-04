@@ -90,6 +90,34 @@
 
         <!-- ============ 右列 ============ -->
         <div>
+          <div class="card" id="card-msa" hidden>
+            <h2>微软正版登录 <span class="hint">设备码授权 · 令牌自动缓存</span></h2>
+            <div id="msa-body">
+              <div class="msa-banner" id="msa-banner" hidden>
+                <div class="msa-line">第 1 步：浏览器打开
+                  <a id="msa-url" href="#" target="_blank" rel="noopener">microsoft.com/link</a>
+                  <button id="btn-msa-copy-url" class="small">复制链接</button>
+                </div>
+                <div class="msa-line">第 2 步：输入代码
+                  <code id="msa-code" class="msa-code">--------</code>
+                  <button id="btn-msa-copy-code" class="small">复制代码</button>
+                </div>
+                <div class="msa-hint" id="msa-hint">等待授权完成… 授权成功后令牌将以角色名自动缓存，之后免登录。</div>
+              </div>
+              <div class="msa-ok" id="msa-ok" hidden>登录成功，认证令牌已缓存（下次启动免登录）。</div>
+              <div class="row">
+                <label>登录方式</label>
+                <select id="msa-kind">
+                  <option value="offline">离线模式</option>
+                  <option value="microsoft">微软正版</option>
+                </select>
+                <input type="text" id="msa-username" placeholder="角色名/账号名" style="width: 150px" />
+                <button id="btn-msa-apply" class="primary">应用并重启 MCC</button>
+              </div>
+              <div class="msa-hint" id="msa-apply-hint" style="display:none"></div>
+            </div>
+          </div>
+
           <div class="card">
             <h2>游戏聊天 / 命令</h2>
             <div class="row">

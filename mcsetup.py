@@ -60,12 +60,14 @@ class MCCAutoSetup:
         username: str = "AstrBot",
         download_url: str = "",
         bundled_bridge_dir: str | Path | None = None,
+        account_kind: str = "offline",
     ) -> None:
         self.log = logger
         self.root = Path(data_dir) / "mcc"
         self.username = (username or "AstrBot").strip() or "AstrBot"
         self.download_url = (download_url or "").strip()
         self.bundled_bridge_dir = Path(bundled_bridge_dir) if bundled_bridge_dir else None
+        self.account_kind = "microsoft" if account_kind == "microsoft" else "offline"
         self._exe: Path | None = None
 
         self.mcc_dir = self.root / "Mcc"
@@ -208,34 +210,21 @@ class MCCAutoSetup:
     def _write_configs(self) -> None:
         host, port = "localhost", 25565
         servers_file = self.config_dir / "servers.toml"
-        if servers_file.exists():
-            return  # user edits survive
-        servers_file.write_text(
-            "Active = \"auto\"\n"
-            "\n"
-            "[[Server]]\n"
-            "Name = \"auto\"\n"
-            f"Host = \"{host}\"\n"
-            f"Port = {port}\n"
-            "Version = \"auto\"\n"
-            "Kind = \"normal\"\n",
-            encoding="utf-8",
-        )
-
-        accounts_file = self.config_dir / "accounts.toml"
-        if not accounts_file.exists():
-            accounts_file.write_text(
-                "Active = \"bot\"\n"
-                "SessionCache = \"disk\"\n"
-                "ProfileKeyCache = \"disk\"\n"
-                "CacheDirectory = \"cache\"\n"
+        if not servers_file.exists():
+            servers_file.write_text(
+                "Active = \"auto\"\n"
                 "\n"
-                "[[Account]]\n"
-                "Name = \"bot\"\n"
-                "Kind = \"offline\"\n"
-                f"Login = \"{self.username}\"\n",
+                "[[Server]]\n"
+                "Name = \"auto\"\n"
+                f"Host = \"{host}\"\n"
+                f"Port = {port}\n"
+                "Version = \"auto\"\n"
+                "Kind = \"normal\"\n",
                 encoding="utf-8",
             )
+
+        # 账号配置始终跟随插件配置（登录方式/角色名在 WebUI 可改）。
+        self.write_account_config()
 
         client_file = self.config_dir / "client.toml"
         if not client_file.exists():
@@ -257,8 +246,36 @@ class MCCAutoSetup:
             )
         self.log.info(f"MCC auto-setup: 配置已生成于 {self.config_dir}")
 
+    def write_account_config(self) -> None:
+        """(Re)write accounts.toml with the configured login kind + username.
+
+        Microsoft 正版走设备码流程：MCC 自行打印设备码并等待浏览器授权，
+        令牌（SessionCache/ProfileKeyCache = disk）以 Login 名缓存，之后免登录。
+        """
+        self.config_dir.mkdir(parents=True, exist_ok=True)
+        kind = self.account_kind
+        accounts_file = self.config_dir / "accounts.toml"
+        accounts_file.write_text(
+            "Active = \"bot\"\n"
+            "SessionCache = \"disk\"\n"
+            "ProfileKeyCache = \"disk\"\n"
+            "CacheDirectory = \"cache\"\n"
+            "\n"
+            "[[Account]]\n"
+            "Name = \"bot\"\n"
+            f"Kind = \"{kind}\"\n"
+            f"Login = \"{self.username}\"\n",
+            encoding="utf-8",
+        )
+        self.log.info(f"MCC auto-setup: 账号配置已更新（{kind} / {self.username}）")
+
     def _install_bridge_plugin(self) -> None:
-        """Copy the bundled mcc_remote_bridge source package into MCC plugins."""
+        """Copy the bundled mcc_remote_bridge source package into MCC plugins.
+
+        当桥接插件版本与 lock 登记版本不一致时，清除全部安装状态（lock/缓存/
+        版本快照/包目录），让后续的首次安装路径以新版本重建——MCC 安装器拒绝
+        同版本覆盖（"must release a new version"），版本化重装是唯一可靠刷新方式。
+        """
         if self.bundled_bridge_dir is None or not self.bundled_bridge_dir.is_dir():
             self.log.warning(
                 "MCC auto-setup: 未找到随插件附带的 mcc_remote_bridge 源码包，"
@@ -266,26 +283,80 @@ class MCCAutoSetup:
             )
             return
 
+        bundled_version = self._read_manifest_version(
+            self.bundled_bridge_dir / "plugin.toml"
+        )
+        lock = self.plugins_dir / "plugins.lock.toml"
+        lock_version = self._read_lock_release_version(lock)
+        version_changed = (
+            lock.exists() and bundled_version and lock_version and bundled_version != lock_version
+        )
+        if version_changed:
+            self.log.info(
+                f"MCC auto-setup: 桥接插件版本变更 {lock_version} -> {bundled_version}，"
+                "清除旧安装状态以重建"
+            )
+            for path in (
+                lock,
+                self.plugins_dir / "cache" / "source" / BRIDGE_PLUGIN_ID,
+                self.plugins_dir / "versions" / BRIDGE_PLUGIN_ID,
+                self.plugins_dir / "userdata" / BRIDGE_PLUGIN_ID,
+                self.plugins_dir / BRIDGE_PLUGIN_ID,
+            ):
+                if path.is_dir():
+                    shutil.rmtree(path, ignore_errors=True)
+                elif path.exists():
+                    try:
+                        path.unlink()
+                    except OSError:
+                        pass
+
         target = self.plugins_dir / BRIDGE_PLUGIN_ID
         marker = target / "plugin.toml"
-        src_marker = self.bundled_bridge_dir / "plugin.toml"
         needs_copy = not marker.exists()
-        if marker.exists() and src_marker.exists():
-            # Refresh when the bundled copy is newer than the installed one.
-            needs_copy = src_marker.stat().st_mtime > marker.stat().st_mtime
         if not needs_copy:
-            return
-        if target.exists():
-            shutil.rmtree(target, ignore_errors=True)
-        shutil.copytree(self.bundled_bridge_dir, target)
-        self.log.info(f"MCC auto-setup: 桥接插件已安装到 {target}")
+            bundled_cs = self.bundled_bridge_dir / "RemoteBridge.cs"
+            installed_cs = target / "RemoteBridge.cs"
+            if bundled_cs.exists() and installed_cs.exists():
+                needs_copy = _file_digest(bundled_cs) != _file_digest(installed_cs)
+        if needs_copy:
+            if target.exists():
+                shutil.rmtree(target, ignore_errors=True)
+            shutil.copytree(self.bundled_bridge_dir, target)
+            self.log.info(f"MCC auto-setup: 桥接插件已安装到 {target}")
+
+    @staticmethod
+    def _read_manifest_version(manifest: Path) -> str:
+        try:
+            for line in manifest.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if line.startswith("version"):
+                    _, _, value = line.partition("=")
+                    return value.strip().strip('"').strip("'")
+        except OSError:
+            pass
+        return ""
+
+    @staticmethod
+    def _read_lock_release_version(lock: Path) -> str:
+        try:
+            import re as _re
+
+            text = lock.read_text(encoding="utf-8")
+            match = _re.search(
+                r"\[\[plugins\]\].*?^\[plugins\.release\].*?^version\s*=\s*\"([^\"]+)\"",
+                text,
+                _re.M | _re.S,
+            )
+            return match.group(1) if match else ""
+        except OSError:
+            return ""
 
     def _refresh_installed_snapshot(self) -> None:
         """同步 MCC 实际加载的版本快照（versions/<id>/<ver>/<any>/<sha>/）。
 
-        MCC 的自动发现/编译缓存都锚定安装器生成的快照与 lock；只更新
-        plugins/<id> 目录不会生效。内容不一致时覆盖快照并清除编译缓存，
-        让 MCC 下次启动重新编译新源码。
+        仅在 lock 与快照版本一致（未触发 _install_bridge_plugin 的重建路径）时
+        用于内容级刷新；版本变更走重建路径，本方法直接跳过。
         """
         lock = self.plugins_dir / "plugins.lock.toml"
         if not lock.exists() or self.bundled_bridge_dir is None:

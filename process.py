@@ -39,6 +39,11 @@ class MCCProcessManager:
         self.logs: collections.deque[dict[str, Any]] = collections.deque(maxlen=log_size)
         self.started_at: float | None = None
         self.last_exit: dict[str, Any] | None = None
+        self._line_hooks: list[Any] = []
+
+    def add_line_hook(self, hook) -> None:
+        """Register a callback invoked with every MCC console line (stripped)."""
+        self._line_hooks.append(hook)
 
     # ------------------------------------------------------------- state
 
@@ -211,6 +216,11 @@ class MCCProcessManager:
                 text = line.decode("utf-8", errors="replace").rstrip("\r\n")
                 if text.strip():
                     self._log_line("mcc", text)
+                    for hook in self._line_hooks:
+                        try:
+                            hook(text)
+                        except Exception:  # noqa: BLE001 - hook errors must not kill the reader
+                            self.log.exception("MCC line hook failed")
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 - reader must never crash the plugin

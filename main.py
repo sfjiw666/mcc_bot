@@ -19,6 +19,7 @@ import asyncio
 import hashlib
 import json
 import re
+import time
 from pathlib import Path
 
 from astrbot.api import AstrBotConfig, logger
@@ -35,6 +36,9 @@ from .process import MCCProcessManager
 PLUGIN_NAME = "astrbot_plugin_mcc_bot"
 BRIDGE_PLUGIN_DIR = "mcc-remote-bridge"
 PUSH_MAX_CHARS = 1600
+MS_DEVICE_CODE_RE = re.compile(
+    r"To sign in, open (\S+) in a browser and enter the code: (\S+)"
+)
 
 
 def _file_sha256(path: Path) -> str:
@@ -84,7 +88,28 @@ class MCBotPlugin(Star):
         self.bridge.on_event(self._on_bridge_event)
         self._sse_queues: set[asyncio.Queue] = set()
         self._started = False
+        # 微软正版设备码状态: idle -> pending(展示设备码) -> ok(已缓存令牌)
+        self.msa: dict = {"state": "idle", "url": None, "code": None, "updated_at": None}
         self._register_web_apis()
+        self._wire_process_mgr(self.process_mgr)
+
+    def _wire_process_mgr(self, mgr: MCCProcessManager) -> None:
+        """挂接 MCC 控制台行回调（process_mgr 可能在自动安装后被替换）。"""
+        mgr.add_line_hook(self._on_mcc_line)
+
+    def _on_mcc_line(self, text: str) -> None:
+        """Watch MCC console for the Microsoft device-code sign-in line."""
+        match = MS_DEVICE_CODE_RE.search(text)
+        if match:
+            self.msa = {
+                "state": "pending",
+                "url": match.group(1),
+                "code": match.group(2),
+                "updated_at": time.time() * 1000,
+            }
+            logger.info(
+                f"微软正版登录: 请打开 {match.group(1)} 输入代码 {match.group(2)} 完成授权"
+            )
 
     # ================================================================ lifecycle
 
@@ -140,6 +165,7 @@ class MCBotPlugin(Star):
             username=str(self.config.get("mc_username") or "AstrBot"),
             download_url=str(self.config.get("mcc_download_url") or ""),
             bundled_bridge_dir=Path(__file__).parent / "mcc_remote_bridge",
+            account_kind=str(self.config.get("account_kind") or "offline"),
         )
         try:
             await setup.download_release()
@@ -156,6 +182,7 @@ class MCBotPlugin(Star):
             config_dir=paths["config_dir"],
             logger=logger,
         )
+        self._wire_process_mgr(self.process_mgr)
         await self._start_managed_process()
         asyncio.create_task(
             self._register_bridge_plugin(
@@ -276,6 +303,20 @@ class MCBotPlugin(Star):
                 pass  # a slow viewer drops frames rather than blocking the pump
 
         etype = event.get("type")
+        # 微软设备码授权成功：MCC 进入配置/游戏阶段即代表令牌已获取并缓存。
+        if (
+            etype == "client_status"
+            and event.get("status") in ("Configuring", "Playing")
+            and self.msa.get("state") == "pending"
+        ):
+            self.msa = {
+                "state": "ok",
+                "url": None,
+                "code": None,
+                "updated_at": time.time() * 1000,
+            }
+            logger.info("微软正版登录成功，认证令牌已由 MCC 缓存（下次启动免登录）")
+
         umos = list(self.config.get("push_umos") or [])
         if not umos:
             return
@@ -701,6 +742,8 @@ class MCBotPlugin(Star):
         register(f"{prefix}/process", self.api_process, ["POST"], "MCC 进程控制")
         register(f"{prefix}/process_logs", self.api_process_logs, ["GET"], "MCC 进程日志")
         register(f"{prefix}/push_sessions", self.api_push_sessions, ["GET"], "推送会话列表")
+        register(f"{prefix}/msa", self.api_msa, ["GET"], "微软正版登录状态")
+        register(f"{prefix}/account", self.api_account, ["POST"], "设置登录方式并重启 MCC")
 
     async def api_status(self):
         await self._ensure_started()
@@ -838,3 +881,56 @@ class MCBotPlugin(Star):
 
     async def api_push_sessions(self):
         return json_response({"sessions": list(self.config.get("push_umos") or [])})
+
+    async def api_msa(self):
+        return json_response(
+            {
+                "msa": self.msa,
+                "account_kind": str(self.config.get("account_kind") or "offline"),
+                "username": str(self.config.get("mc_username") or "AstrBot"),
+                "client_status": (self.bridge.cached_status() or {}).get("client_status"),
+            }
+        )
+
+    async def api_account(self):
+        payload = await request.json(default={})
+        kind = str(payload.get("kind") or "").strip()
+        username = str(payload.get("username") or "").strip()
+        if kind not in ("offline", "microsoft"):
+            return error_response("kind must be offline|microsoft", status_code=400)
+        if not username:
+            return error_response("username is required", status_code=400)
+
+        self.config["account_kind"] = kind
+        self.config["mc_username"] = username
+        self.config.save_config()
+
+        # 重新生成 accounts.toml 并重启 MCC 以应用新登录方式。
+        try:
+            from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
+
+            base = Path(get_astrbot_plugin_data_path())
+        except Exception:
+            base = Path("data")
+        configured_dir = str(self.config.get("mcc_data_dir") or "").strip()
+        data_dir = Path(configured_dir) if configured_dir else base / (getattr(self, "name", None) or PLUGIN_NAME)
+        setup = MCCAutoSetup(
+            logger=logger,
+            data_dir=data_dir,
+            username=username,
+            download_url=str(self.config.get("mcc_download_url") or ""),
+            bundled_bridge_dir=Path(__file__).parent / "mcc_remote_bridge",
+            account_kind=kind,
+        )
+        setup.write_account_config()
+        self.msa = {"state": "idle", "url": None, "code": None, "updated_at": None}
+
+        restarted = False
+        if self.process_mgr.is_configured():
+            await self.process_mgr.restart()
+            restarted = True
+            if bool(self.config.get("auto_connect")):
+                server = str(self.config.get("mc_server_address") or "").strip()
+                if server:
+                    asyncio.create_task(self._auto_connect_when_ready(server))
+        return json_response({"ok": True, "kind": kind, "username": username, "restarted": restarted})
