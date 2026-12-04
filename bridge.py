@@ -77,6 +77,19 @@ class MCCBridge:
             self._session = None
         self.ws_connected = False
 
+    async def reconnect_now(self) -> None:
+        """立刻重连 WebSocket（MCC 刚启动时调用，不等重试退避）。"""
+        if self._closing:
+            return
+        task, self._ws_task = self._ws_task, None
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+        await self.start()
+
     def on_event(self, listener: Callable[[dict[str, Any]], Awaitable[None]]) -> None:
         """Register an async callback invoked for every pushed event."""
         self._listeners.append(listener)

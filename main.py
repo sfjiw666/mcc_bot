@@ -99,7 +99,9 @@ class MCBotPlugin(Star):
 
     def _on_mcc_line(self, text: str) -> None:
         """Watch MCC console for the Microsoft device-code sign-in line."""
-        match = MS_DEVICE_CODE_RE.search(text)
+        # Linux 终端会给代码/URL 加 ANSI 颜色码，先剥离再匹配。
+        clean = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text)
+        match = MS_DEVICE_CODE_RE.search(clean)
         if match:
             self.msa = {
                 "state": "pending",
@@ -112,6 +114,14 @@ class MCBotPlugin(Star):
             )
 
     # ================================================================ lifecycle
+
+    @filter.on_astrbot_loaded()
+    async def on_astrbot_loaded(self):
+        """AstrBot 启动完成即拉起 MCC/桥接，无需等待首次使用。"""
+        try:
+            await self._ensure_started()
+        except Exception as exc:  # noqa: BLE001 - 启动失败不阻塞 AstrBot
+            logger.error(f"MCC 自动启动失败: {type(exc).__name__}: {exc}")
 
     async def _ensure_started(self) -> None:
         """Start background work on first use (the plugin __init__ has no loop yet)."""
@@ -146,8 +156,20 @@ class MCBotPlugin(Star):
         result = await self.process_mgr.start()
         if result.get("ok"):
             logger.info(f"MCC 进程已由插件启动 (pid {result.get('pid')})")
+            asyncio.create_task(self._kick_bridge_after_mcc_start())
         else:
             logger.warning(f"MCC 进程启动失败: {result.get('error')}")
+
+    async def _kick_bridge_after_mcc_start(self) -> None:
+        """MCC 启动后立即探活并让桥接 WS 马上连上（不等重试退避）。"""
+        for _ in range(12):
+            await asyncio.sleep(1.5)
+            try:
+                await self.bridge.probe(timeout=1.5)
+                await self.bridge.reconnect_now()
+                return
+            except Exception:
+                continue
 
     async def _auto_setup_and_start(self) -> None:
         try:

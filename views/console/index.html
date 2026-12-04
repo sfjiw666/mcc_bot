@@ -908,10 +908,11 @@ async function init() {
       const data = await apiGet("status");
       procStateCache = data.process || {};
       renderStatus(data);
+      renderProcessLogs((await apiGet("process_logs", { limit: 80 })).lines || []);
     } catch (e) {
       /* 网络抖动忽略 */
     }
-  }, 8000);
+  }, 4000);
 
   // 背包 20 秒刷新一次（游戏内变化时点「刷新背包」立即更新）
   setInterval(async () => {
