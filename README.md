@@ -3,6 +3,8 @@
 让 AstrBot 机器人操控 **Minecraft Console Client 2.0 (MCC)** 里的 MC 角色，在服务器中游玩：
 状态监控、聊天发言、服务器命令、寻路移动、挖掘交互、事件推送，以及 **WebUI 实时控制台**。
 
+**开发商**：梦创 ｜ **QQ 交流群**：167017318（问题反馈、功能建议、交流围观均可）
+
 > 游戏客户端是 MCC 2.0（C#/.NET 10，DMCBK/UMPK 协议栈，非 mineflayer）。
 > 本仓库已附带 MCC 侧配套插件 [`mcc_remote_bridge/`](mcc_remote_bridge/)（DMCBK 源码插件，
 > 在 MCC 进程内开启本地 HTTP + WebSocket 控制面），两部分一起部署才能工作。
