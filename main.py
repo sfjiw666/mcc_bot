@@ -153,7 +153,7 @@ class MCBotPlugin(Star):
                         self._make_setup().write_account_config()
                         await self.process_mgr.restart()
                         asyncio.create_task(self._kick_bridge_after_mcc_start())
-                        if bool(self.config.get("auto_connect")):
+                        if self._should_auto_connect():
                             server = str(self.config.get("mc_server_address") or "").strip()
                             if server:
                                 asyncio.create_task(self._auto_connect_when_ready(server))
@@ -180,8 +180,7 @@ class MCBotPlugin(Star):
                     # 托管 + 开启自动连服：会话断了(MCC 还活着)时自动重连
                     if (
                         self.process_mgr.is_running()
-                        and bool(self.config.get("auto_connect"))
-                        and str(self.config.get("mc_server_address") or "").strip()
+                        and self._should_auto_connect()
                     ):
                         try:
                             await self.bridge.probe(timeout=2.0)
@@ -237,6 +236,16 @@ class MCBotPlugin(Star):
     def _wire_process_mgr(self, mgr: MCCProcessManager) -> None:
         """挂接 MCC 控制台行回调（process_mgr 可能在自动安装后被替换）。"""
         mgr.add_line_hook(self._on_mcc_line)
+
+    def _should_auto_connect(self) -> bool:
+        """是否应自动发起连接。微软正版模式下只要配了服务器地址就连接——
+        连接过程会触发设备码授权，这是正版登录的必经步骤。"""
+        server = str(self.config.get("mc_server_address") or "").strip()
+        if not server:
+            return False
+        if str(self.config.get("account_kind") or "offline") == "microsoft":
+            return True
+        return bool(self.config.get("auto_connect"))
 
     def _on_mcc_line(self, text: str) -> None:
         """Watch MCC console for the Microsoft device-code sign-in line."""
@@ -363,7 +372,7 @@ class MCBotPlugin(Star):
         )
 
         server = str(self.config.get("mc_server_address") or "").strip()
-        if bool(self.config.get("auto_connect")) and server:
+        if self._should_auto_connect():
             asyncio.create_task(self._auto_connect_when_ready(server))
 
     async def _register_bridge_plugin(self, plugins_dir: Path, bundled_dir: Path) -> None:
@@ -925,6 +934,7 @@ class MCBotPlugin(Star):
         register(f"{prefix}/push_sessions", self.api_push_sessions, ["GET"], "推送会话列表")
         register(f"{prefix}/msa", self.api_msa, ["GET"], "微软正版登录状态")
         register(f"{prefix}/account", self.api_account, ["POST"], "设置登录方式并重启 MCC")
+        register(f"{prefix}/msa_logout", self.api_msa_logout, ["POST"], "清除正版令牌缓存并重新授权")
 
     async def api_status(self):
         await self._ensure_started()
@@ -1138,6 +1148,33 @@ class MCBotPlugin(Star):
                 "account_kind": str(self.config.get("account_kind") or "offline"),
                 "username": str(self.config.get("mc_username") or "AstrBot"),
                 "client_status": (self.bridge.cached_status() or {}).get("client_status"),
+                "server": str(self.config.get("mc_server_address") or "").strip(),
+                "auto_connect": self._should_auto_connect(),
+            }
+        )
+
+    async def api_msa_logout(self):
+        """清除 MCC 登录令牌缓存并重启 MCC，强制重新走设备码授权。"""
+        self.msa = {"state": "idle", "url": None, "code": None, "updated_at": None}
+        cleared = False
+        try:
+            cleared = self._make_setup().clear_mcc_auth_cache()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"清除令牌缓存失败: {exc}")
+        restarted = False
+        if self.process_mgr.is_configured() and self.process_mgr.is_running():
+            await self.process_mgr.restart()
+            restarted = True
+            if self._should_auto_connect():
+                server = str(self.config.get("mc_server_address") or "").strip()
+                if server:
+                    asyncio.create_task(self._auto_connect_when_ready(server))
+        return json_response(
+            {
+                "ok": True,
+                "cleared": cleared,
+                "restarted": restarted,
+                "message": "令牌缓存已清除，重新连接后将弹出新的设备码" if cleared else "未找到令牌缓存",
             }
         )
 
@@ -1174,10 +1211,7 @@ class MCBotPlugin(Star):
             else:
                 message = "MCC 未由插件托管，重启 MCC 后生效"
         # 微软正版：应用后立即发起一次连接以弹出设备码（不依赖 auto_connect 配置）。
-        if kind == "microsoft" and str(self.config.get("mc_server_address") or "").strip():
-            server = str(self.config.get("mc_server_address") or "").strip()
-            asyncio.create_task(self._auto_connect_when_ready(server))
-        elif restarted and bool(self.config.get("auto_connect")):
+        if kind == "microsoft" or self._should_auto_connect():
             server = str(self.config.get("mc_server_address") or "").strip()
             if server:
                 asyncio.create_task(self._auto_connect_when_ready(server))

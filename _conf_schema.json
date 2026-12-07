@@ -32,8 +32,8 @@
   "auto_connect": {
     "description": "MCC 启动后自动连接服务器",
     "type": "bool",
-    "default": false,
-    "hint": "开启并填写下方服务器地址后，MCC 启动并桥接成功后会自动进入该服务器"
+    "default": true,
+    "hint": "开启后 MCC 启动/掉线会自动连接服务器；微软正版模式下无论开关，只要填了服务器地址就会自动连接以触发设备码授权"
   },
   "mc_server_address": {
     "description": "MC 服务器地址",

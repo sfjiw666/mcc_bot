@@ -496,6 +496,14 @@ async function pollMsa() {
     // 有待授权设备码或微软模式时保持 3 秒轮询；否则降频。
     const active = (data.msa && data.msa.state === "pending") || data.account_kind === "microsoft";
     scheduleMsaPoll(active ? 3000 : 8000);
+    // 微软正版但没填服务器地址：连接不会发生，设备码也不会出现
+    const hint = $("msa-apply-hint");
+    if (data.account_kind === "microsoft" && !(data.server || "").trim() && !state.msaBusy) {
+      hint.style.display = "";
+      hint.textContent = "已选择微软正版：请在插件配置或下方填写服务器地址（host:port）并应用，连接时将自动弹出设备码。";
+    } else if (hint.textContent.startsWith("已选择微软正版")) {
+      hint.style.display = "none";
+    }
   } catch (e) {
     scheduleMsaPoll(8000);
   }
@@ -533,6 +541,18 @@ function bindMsaUi() {
       toast("登录方式已应用", "ok");
     } catch (e) {
       hint.textContent = "";
+    }
+  });
+  $("btn-msa-reauth").addEventListener("click", async () => {
+    if (!confirm("清除已缓存的登录令牌并重启 MCC？下次连接将重新弹出设备码授权。")) return;
+    const hint = $("msa-apply-hint");
+    hint.style.display = "";
+    try {
+      const r = await apiPost("msa_logout", {});
+      hint.textContent = r.message || "已清除令牌缓存";
+      toast(r.message || "已清除", r.cleared ? "ok" : "");
+    } catch (e) {
+      toast("清除失败", "err");
     }
   });
 }

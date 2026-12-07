@@ -269,6 +269,25 @@ class MCCAutoSetup:
         )
         self.log.info(f"MCC auto-setup: 账号配置已更新（{kind} / {self.username}）")
 
+    def clear_mcc_auth_cache(self) -> bool:
+        '''清除 MCC 的登录令牌缓存（configurations/cache），下次连接将重新走设备码授权。'''
+        cache_dir = self.config_dir / "cache"
+        if not cache_dir.is_dir():
+            return False
+        removed = False
+        for child in cache_dir.iterdir():
+            try:
+                if child.is_dir():
+                    shutil.rmtree(child, ignore_errors=True)
+                else:
+                    child.unlink()
+                removed = True
+            except OSError:
+                pass
+        if removed:
+            self.log.info("MCC auto-setup: 登录令牌缓存已清除（下次连接需重新授权）")
+        return removed
+
     def _install_bridge_plugin(self) -> None:
         """Copy the bundled mcc_remote_bridge source package into MCC plugins.
 
