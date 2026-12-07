@@ -18,7 +18,11 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import re
+import signal
+import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -50,6 +54,21 @@ def _file_sha256(path: Path) -> str:
     except OSError:
         return ""
     return h.hexdigest()
+
+
+def _kill_pid(pid: int) -> None:
+    """跨平台强杀进程（用于外部 MCC 实例的可靠停止）。"""
+    if sys.platform.startswith("win"):
+        subprocess.run(
+            ["taskkill", "/F", "/PID", str(pid)],
+            capture_output=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    else:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
 
 # Actions the WebUI and chat commands share with the bridge.
 ACTION_SPECS = {
@@ -88,7 +107,8 @@ class MCBotPlugin(Star):
         self.bridge.on_event(self._on_bridge_event)
         self._sse_queues: set[asyncio.Queue] = set()
         self._started = False
-        self._manual_stop = False
+        self._expect_mcc = False
+        self._had_bridge_before = False
         self._ws_down_count = 0
         self._external_mcc = False
         self._watchdog_task: asyncio.Task | None = None
@@ -121,7 +141,7 @@ class MCBotPlugin(Star):
                     )
                     if (
                         auto
-                        and not self._manual_stop
+                        and self._expect_mcc
                         and not self.process_mgr.is_running()
                     ):
                         logger.warning("检测到 MCC 进程退出，自动重启")
@@ -143,6 +163,19 @@ class MCBotPlugin(Star):
                             await self.bridge.reconnect_now()
                     else:
                         self._ws_down_count = 0
+                    # 外部实例消失且自动模式开启 → 拉起自己的托管 MCC
+                    if (
+                        auto
+                        and not self.process_mgr.is_running()
+                        and not self._expect_mcc
+                        and self._had_bridge_before
+                    ):
+                        try:
+                            await self.bridge.probe(timeout=2.0)
+                        except Exception:
+                            self._had_bridge_before = False
+                            logger.warning("外部 MCC 实例已消失，自动拉起插件托管的 MCC")
+                            asyncio.create_task(self._auto_setup_and_start())
                     # 托管 + 开启自动连服：会话断了(MCC 还活着)时自动重连
                     if (
                         self.process_mgr.is_running()
@@ -169,6 +202,8 @@ class MCBotPlugin(Star):
                             pass
             except Exception as exc:  # noqa: BLE001 - 看门狗自身必须存活
                 logger.debug(f"watchdog tick error: {type(exc).__name__}: {exc}")
+            if self.bridge.ws_connected:
+                self._had_bridge_before = True
             await asyncio.sleep(15)
 
     def _account_config_changed(self) -> bool:
@@ -245,6 +280,7 @@ class MCBotPlugin(Star):
             await self.bridge.probe(timeout=3.0)
             logger.info("检测到已在运行的 MCC 桥接，直接使用现有实例")
             self._external_mcc = True
+            self._had_bridge_before = True
             await self.bridge.start()
             asyncio.create_task(self._adopt_or_prepare())
             return
@@ -288,7 +324,7 @@ class MCBotPlugin(Star):
             return
         result = await self.process_mgr.start()
         if result.get("ok"):
-            self._manual_stop = False
+            self._expect_mcc = True
             logger.info(f"MCC 进程已由插件启动 (pid {result.get('pid')})")
             asyncio.create_task(self._kick_bridge_after_mcc_start())
         else:
@@ -427,8 +463,14 @@ class MCBotPlugin(Star):
             self._watchdog_task.cancel()
             self._watchdog_task = None
         await self.bridge.stop()
-        # The MCC child process is intentionally left running: AstrBot may just be
-        # reloading this plugin, and an idle MCC keeps its session for the next load.
+        # 关闭/重载插件时终止托管的 MCC 进程，避免后台孤儿进程。
+        # （重载场景：新实例的看门狗会自动重新拉起 MCC 并恢复桥接/会话。）
+        if self.process_mgr.is_configured() and self.process_mgr.is_running():
+            try:
+                await self.process_mgr.stop()
+                logger.info("插件终止：托管的 MCC 进程已停止")
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"插件终止时停止 MCC 失败: {exc}")
         for queue in self._sse_queues:
             queue.put_nowait(None)
         self._sse_queues.clear()
@@ -743,7 +785,7 @@ class MCBotPlugin(Star):
     @mc.command("stop")
     async def mc_stop(self, event: AstrMessageEvent):
         """停止 MCC 进程（需在配置里开启托管）"""
-        self._manual_stop = True
+        self._expect_mcc = False
         result = await self.process_mgr.stop()
         if result.get("ok"):
             yield event.plain_result("✅ MCC 已停止")
@@ -1039,15 +1081,24 @@ class MCBotPlugin(Star):
                 return json_response({"ok": True, "pid": None, "message": "正在自动下载并启动 MCC（首次需要联网下载）"})
             result = await self.process_mgr.start()
             if result.get("ok"):
-                self._manual_stop = False
+                self._expect_mcc = True
             return json_response(result)
         if action == "stop":
             if owned_running:
-                self._manual_stop = True
+                self._expect_mcc = False
                 result = await self.process_mgr.stop()
                 return json_response(result)
             if external_alive:
-                self._manual_stop = True
+                self._expect_mcc = False
+                # 外部实例同样按 PID 强杀，保证任何状态下（含认证等待）都能停止。
+                try:
+                    health = await self.bridge.probe(timeout=2.0)
+                    pid = (health or {}).get("pid")
+                    if pid:
+                        _kill_pid(int(pid))
+                        return json_response({"ok": True, "message": f"已终止外部 MCC 进程 (pid {pid})"})
+                except Exception:
+                    pass
                 try:
                     await self.bridge.host_command("/exit")
                     return json_response({"ok": True, "message": "已向外部 MCC 发送退出命令"})
@@ -1056,9 +1107,8 @@ class MCBotPlugin(Star):
             return json_response({"ok": False, "error": "MCC 未在运行"})
         if action == "restart":
             if owned_running:
-                self._manual_stop = True
                 await self.process_mgr.stop()
-                self._manual_stop = False
+                self._expect_mcc = True
                 result = await self.process_mgr.start()
                 if result.get("ok"):
                     asyncio.create_task(self._kick_bridge_after_mcc_start())
@@ -1128,7 +1178,11 @@ class MCBotPlugin(Star):
                 message = "正在启动 MCC 以应用新登录方式"
             else:
                 message = "MCC 未由插件托管，重启 MCC 后生效"
-        if restarted and bool(self.config.get("auto_connect")):
+        # 微软正版：应用后立即发起一次连接以弹出设备码（不依赖 auto_connect 配置）。
+        if kind == "microsoft" and str(self.config.get("mc_server_address") or "").strip():
+            server = str(self.config.get("mc_server_address") or "").strip()
+            asyncio.create_task(self._auto_connect_when_ready(server))
+        elif restarted and bool(self.config.get("auto_connect")):
             server = str(self.config.get("mc_server_address") or "").strip()
             if server:
                 asyncio.create_task(self._auto_connect_when_ready(server))
