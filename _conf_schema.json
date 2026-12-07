@@ -9,9 +9,18 @@
     "description": "登录方式",
     "type": "string",
     "default": "offline",
-    "options": ["offline", "microsoft"],
-    "labels": ["离线模式", "微软正版"],
-    "subtitles": ["私有服务器（免登录）", "正版服务器：浏览器输入设备码授权，令牌自动缓存"],
+    "options": [
+      "offline",
+      "microsoft"
+    ],
+    "labels": [
+      "离线模式",
+      "微软正版"
+    ],
+    "subtitles": [
+      "私有服务器（免登录）",
+      "正版服务器：浏览器输入设备码授权，令牌自动缓存"
+    ],
     "hint": "微软正版：连接时会显示设备码，在 WebUI「MC 控制台」或浏览器打开 microsoft.com/link 完成授权；令牌以角色名缓存，之后免登录"
   },
   "mc_username": {
@@ -37,12 +46,6 @@
     "type": "string",
     "default": "",
     "hint": "留空则按平台自动选择 GitHub 官方发行包；服务器访问 GitHub 困难时可填镜像/自建直链（zip 或 tar.gz）"
-  },
-  "mcc_data_dir": {
-    "description": "MCC 数据目录（可选）",
-    "type": "string",
-    "default": "",
-    "hint": "自动安装时 MCC 及其配置的存放位置；留空使用插件数据目录 data/plugin_data/astrbot_plugin_mcc_bot/mcc"
   },
   "bridge_host": {
     "description": "MCC 桥接地址",

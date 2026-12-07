@@ -31,6 +31,7 @@ from astrbot.api.event import MessageChain, filter
 from astrbot.api.event import AstrMessageEvent
 from astrbot.api.star import Context, Star
 from astrbot.api.web import error_response, json_response, request, stream_response
+from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
 from astrbot.core.star.filter.command import GreedyStr
 
 from .bridge import BridgeError, MCCBridge, format_event_line
@@ -222,17 +223,11 @@ class MCBotPlugin(Star):
         return cur_kind != want_kind or cur_user != want_user
 
     def _make_setup(self) -> MCCAutoSetup:
-        try:
-            from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
-
-            base = Path(get_astrbot_plugin_data_path())
-        except Exception:
-            base = Path("data")
-        configured_dir = str(self.config.get("mcc_data_dir") or "").strip()
-        data_dir = Path(configured_dir) if configured_dir else base / (getattr(self, "name", None) or PLUGIN_NAME)
+        """持久化数据固定在 AstrBot 插件数据目录内，禁止任何外部路径。"""
+        base = Path(get_astrbot_plugin_data_path())
         return MCCAutoSetup(
             logger=logger,
-            data_dir=data_dir,
+            data_dir=base / PLUGIN_NAME,
             username=str(self.config.get("mc_username") or "AstrBot"),
             download_url=str(self.config.get("mcc_download_url") or ""),
             bundled_bridge_dir=Path(__file__).parent / "mcc_remote_bridge",
