@@ -148,6 +148,12 @@ ul.events time { color: var(--muted); font-size: 12px; font-family: var(--mono);
   background: rgba(34, 197, 94, 0.08); border-radius: 8px; padding: 10px 12px;
   font-size: 13px; margin-bottom: 10px; color: var(--ok);
 }
+.msa-err {
+  border: 1px solid var(--bad); border-left: 4px solid var(--bad);
+  background: rgba(239, 68, 68, 0.08); border-radius: 8px; padding: 10px 12px;
+  font-size: 12px; margin-bottom: 10px; color: var(--bad);
+  font-family: var(--mono); word-break: break-all; white-space: pre-wrap;
+}
 select {
   border: 1px solid var(--border); background: var(--bg); color: var(--text);
   padding: 6px 10px; border-radius: 8px; font-size: 13px;

@@ -156,6 +156,12 @@ ul.events time { color: var(--muted); font-size: 12px; font-family: var(--mono);
   background: rgba(34, 197, 94, 0.08); border-radius: 8px; padding: 10px 12px;
   font-size: 13px; margin-bottom: 10px; color: var(--ok);
 }
+.msa-err {
+  border: 1px solid var(--bad); border-left: 4px solid var(--bad);
+  background: rgba(239, 68, 68, 0.08); border-radius: 8px; padding: 10px 12px;
+  font-size: 12px; margin-bottom: 10px; color: var(--bad);
+  font-family: var(--mono); word-break: break-all; white-space: pre-wrap;
+}
 select {
   border: 1px solid var(--border); background: var(--bg); color: var(--text);
   padding: 6px 10px; border-radius: 8px; font-size: 13px;
@@ -281,6 +287,7 @@ select {
                 <div class="msa-hint" id="msa-hint">等待授权完成… 授权成功后令牌将以角色名自动缓存，之后免登录。</div>
               </div>
               <div class="msa-ok" id="msa-ok" hidden>登录成功，认证令牌已缓存（下次启动免登录）。</div>
+              <div class="msa-err" id="msa-error" hidden></div>
               <div class="row">
                 <label>登录方式</label>
                 <select id="msa-kind">
@@ -796,7 +803,7 @@ function renderMsa(msa, accountKind, username) {
   const state = msa && msa.state;
   if (!accountKind || accountKind === "offline") {
     // 离线模式默认收起，但设备码出现时（用户临时切了配置）仍然展示
-    card.hidden = !(state === "pending");
+    card.hidden = !(state === "pending" || state === "error");
   } else {
     card.hidden = false;
   }
@@ -805,9 +812,11 @@ function renderMsa(msa, accountKind, username) {
 
   const banner = $("msa-banner");
   const ok = $("msa-ok");
+  const err = $("msa-error");
   if (state === "pending" && msa.url && msa.code) {
     banner.hidden = false;
     ok.hidden = true;
+    err.hidden = true;
     $("msa-url").textContent = msa.url;
     $("msa-url").href = msa.url;
     $("msa-code").textContent = msa.code;
@@ -818,9 +827,17 @@ function renderMsa(msa, accountKind, username) {
   } else if (state === "ok") {
     banner.hidden = true;
     ok.hidden = false;
+    err.hidden = true;
+  } else if (state === "error") {
+    banner.hidden = true;
+    ok.hidden = true;
+    err.hidden = false;
+    err.textContent = "MCC 报告授权异常：" + (msa.error || msa.last_line || "未知错误") +
+      "。请检查服务器到 microsoft.com 的网络连通性，或点击「重新授权」重试。";
   } else {
     banner.hidden = true;
     ok.hidden = true;
+    err.hidden = true;
   }
 }
 

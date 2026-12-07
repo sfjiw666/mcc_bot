@@ -461,7 +461,7 @@ function renderMsa(msa, accountKind, username) {
   const state = msa && msa.state;
   if (!accountKind || accountKind === "offline") {
     // 离线模式默认收起，但设备码出现时（用户临时切了配置）仍然展示
-    card.hidden = !(state === "pending");
+    card.hidden = !(state === "pending" || state === "error");
   } else {
     card.hidden = false;
   }
@@ -470,9 +470,11 @@ function renderMsa(msa, accountKind, username) {
 
   const banner = $("msa-banner");
   const ok = $("msa-ok");
+  const err = $("msa-error");
   if (state === "pending" && msa.url && msa.code) {
     banner.hidden = false;
     ok.hidden = true;
+    err.hidden = true;
     $("msa-url").textContent = msa.url;
     $("msa-url").href = msa.url;
     $("msa-code").textContent = msa.code;
@@ -483,9 +485,17 @@ function renderMsa(msa, accountKind, username) {
   } else if (state === "ok") {
     banner.hidden = true;
     ok.hidden = false;
+    err.hidden = true;
+  } else if (state === "error") {
+    banner.hidden = true;
+    ok.hidden = true;
+    err.hidden = false;
+    err.textContent = "MCC 报告授权异常：" + (msa.error || msa.last_line || "未知错误") +
+      "。请检查服务器到 microsoft.com 的网络连通性，或点击「重新授权」重试。";
   } else {
     banner.hidden = true;
     ok.hidden = true;
+    err.hidden = true;
   }
 }
 

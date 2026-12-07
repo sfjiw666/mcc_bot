@@ -44,6 +44,14 @@ PUSH_MAX_CHARS = 1600
 MS_DEVICE_CODE_RE = re.compile(
     r"To sign in, open (\S+) in a browser and enter the code: (\S+)"
 )
+# 授权相关日志行（含本地化变体的宽匹配）
+MS_AUTH_LINE_RE = re.compile(
+    r"(sign[ -]?in|microsoft|device[ .-]?code|认证|授权|登录)", re.I
+)
+MS_AUTH_FAIL_RE = re.compile(
+    r"(fail|error|exception|denied|refused|timed?[ _-]?out|unreachable|无法|失败|异常|超时|拒绝)",
+    re.I,
+)
 
 
 def _file_sha256(path: Path) -> str:
@@ -248,20 +256,49 @@ class MCBotPlugin(Star):
         return bool(self.config.get("auto_connect"))
 
     def _on_mcc_line(self, text: str) -> None:
-        """Watch MCC console for the Microsoft device-code sign-in line."""
+        """Watch MCC console for the Microsoft device-code sign-in line.
+
+        同时捕获授权失败/异常行（如网络无法访问微软授权端点），在登录卡片上
+        如实展示 MCC 的反馈，而不是让用户面对无提示的等待。
+        """
         # Linux 终端会给代码/URL 加 ANSI 颜色码，先剥离再匹配。
         clean = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text)
         match = MS_DEVICE_CODE_RE.search(clean)
+        now = time.time() * 1000
         if match:
             self.msa = {
                 "state": "pending",
                 "url": match.group(1),
                 "code": match.group(2),
-                "updated_at": time.time() * 1000,
+                "updated_at": now,
+                "last_line": None,
+                "error": None,
             }
             logger.info(
                 f"微软正版登录: 请打开 {match.group(1)} 输入代码 {match.group(2)} 完成授权"
             )
+            return
+        # 授权过程/失败的可见行：包含微软登录关键词的行都记录，便于用户排查。
+        if MS_AUTH_LINE_RE.search(clean) and len(clean) <= 400:
+            state = self.msa.get("state")
+            if MS_AUTH_FAIL_RE.search(clean):
+                if state in ("pending", "idle", "error", ""):
+                    self.msa = {
+                        "state": "error",
+                        "url": self.msa.get("url"),
+                        "code": self.msa.get("code"),
+                        "updated_at": now,
+                        "last_line": clean,
+                        "error": clean,
+                    }
+                    logger.warning(f"微软正版授权异常: {clean}")
+            elif state in ("pending", "error", ""):
+                self.msa = {
+                    **self.msa,
+                    "state": self.msa.get("state") or "idle",
+                    "updated_at": now,
+                    "last_line": clean,
+                }
 
     # ================================================================ lifecycle
 
