@@ -101,6 +101,12 @@
     "default": true,
     "hint": "进入/离开服务器、断线等事件推送到订阅会话"
   },
+  "push_msa": {
+    "description": "推送正版登录设备码",
+    "type": "bool",
+    "default": true,
+    "hint": "微软正版授权时把登录链接与设备码推送到订阅会话（QQ 等），聊天平台即可完成授权；授权成功后也会通知"
+  },
   "push_umos": {
     "description": "推送会话",
     "type": "list",

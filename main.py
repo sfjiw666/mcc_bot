@@ -204,6 +204,8 @@ class MCBotPlugin(Star):
         self._install_task: asyncio.Task | None = None
         # 微软正版设备码状态: idle -> pending(展示设备码) -> ok(已缓存令牌)
         self.msa: dict = {"state": "idle", "url": None, "code": None, "updated_at": None}
+        self._msa_pushed_code: str | None = None  # 已推送过的设备码（防同码重复推送）
+        self._msa_success_pushed = False  # 授权成功通知只需发一次
         # 聊天关键词监控（WebUI 可热增删，存插件数据目录，见 ChatKeywordStore）
         self.keyword_store = ChatKeywordStore(Path(get_astrbot_plugin_data_path()) / PLUGIN_NAME)
         self._register_web_apis()
@@ -370,6 +372,7 @@ class MCBotPlugin(Star):
             logger.info(
                 f"微软正版登录: 请打开 {match.group(1)} 输入代码 {match.group(2)} 完成授权"
             )
+            self._push_msa_credentials(match.group(1), match.group(2))
             return
         # 授权过程/失败的可见行：包含微软登录关键词的行都记录，便于用户排查。
         if MS_AUTH_LINE_RE.search(clean) and len(clean) <= 400:
@@ -392,6 +395,59 @@ class MCBotPlugin(Star):
                     "updated_at": now,
                     "last_line": clean,
                 }
+
+    # ---------------------------------------------------------------- msa push
+
+    def _push_msa_credentials(self, url: str, code: str) -> None:
+        """把正版登录链接与设备码推送到订阅会话（QQ 等），聊天平台即可完成授权。
+
+        hook 在事件循环线程内被调用，可直接建任务；同一设备码不重复推送。
+        """
+        if code == self._msa_pushed_code:
+            return
+        self._msa_pushed_code = code
+        self._msa_success_pushed = False  # 新一轮授权：成功通知重新可用
+        if not bool(self.config.get("push_msa", True)):
+            return
+        try:
+            asyncio.get_running_loop().create_task(self._send_msa_push(url, code))
+        except RuntimeError:
+            pass  # 无运行中的事件循环（极端时序）：放弃推送，WebUI 登录卡仍可见
+
+    async def _send_msa_push(self, url: str, code: str) -> None:
+        umos = list(self.config.get("push_umos") or [])
+        if not umos:
+            logger.info(f"正版登录设备码已捕获（未配置推送会话，仅 WebUI 展示）: {url} 代码 {code}")
+            return
+        text = f"🔐 正版登录：请在浏览器打开 {url} 并输入代码 {code} 完成授权（15 分钟内有效）"
+        chain = MessageChain().message(text[:PUSH_MAX_CHARS])
+        for umo in umos:
+            try:
+                await self.context.send_message(umo, chain)
+                logger.info(f"正版登录设备码已推送到会话 {umo}")
+            except Exception as exc:  # noqa: BLE001 - 单个会话失败不影响其他
+                logger.warning(f"设备码推送会话 {umo} 失败: {exc}")
+
+    def _push_msa_success(self) -> None:
+        """授权成功后通知订阅会话（一次授权只通知一次）。"""
+        if self._msa_success_pushed or not bool(self.config.get("push_msa", True)):
+            return
+        self._msa_success_pushed = True
+        try:
+            asyncio.get_running_loop().create_task(self._send_msa_success())
+        except RuntimeError:
+            pass
+
+    async def _send_msa_success(self) -> None:
+        umos = list(self.config.get("push_umos") or [])
+        if not umos:
+            return  # 无订阅会话：成功通知无处可发，静默
+        chain = MessageChain().message("✅ 微软正版授权成功，登录令牌已缓存（之后启动免登录）")
+        for umo in umos:
+            try:
+                await self.context.send_message(umo, chain)
+            except Exception as exc:  # noqa: BLE001 - 单个会话失败不影响其他
+                logger.warning(f"授权成功通知会话 {umo} 失败: {exc}")
 
     # ================================================================ lifecycle
 
@@ -630,6 +686,7 @@ class MCBotPlugin(Star):
                 "updated_at": time.time() * 1000,
             }
             logger.info("微软正版登录成功，认证令牌已由 MCC 缓存（下次启动免登录）")
+            self._push_msa_success()
 
         umos = list(self.config.get("push_umos") or [])
         if not umos:
@@ -1407,6 +1464,8 @@ class MCBotPlugin(Star):
     async def api_msa_logout(self):
         """清除 MCC 登录令牌缓存并重启 MCC，强制重新走设备码授权。"""
         self.msa = {"state": "idle", "url": None, "code": None, "updated_at": None}
+        self._msa_pushed_code = None
+        self._msa_success_pushed = False
         cleared = False
         try:
             cleared = self._make_setup().clear_mcc_auth_cache()
@@ -1446,6 +1505,8 @@ class MCBotPlugin(Star):
         setup = self._make_setup()
         setup.write_account_config()
         self.msa = {"state": "idle", "url": None, "code": None, "updated_at": None}
+        self._msa_pushed_code = None
+        self._msa_success_pushed = False
 
         restarted = False
         message = None
