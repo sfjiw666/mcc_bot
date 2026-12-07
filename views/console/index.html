@@ -950,7 +950,10 @@ function bindMsaUi() {
 // ================= MCC 安装进度 =================
 
 let setupPollTimer = null;
+let setupHideTimer = null;
 let prevSetupPhase = "idle";
+let setupDoneHandled = false; // 完成态是否已处理：展示后收起 / 打开页面即收起
+const SETUP_DONE_VISIBLE_MS = 10000; // 完成后短暂展示结果再自动收起
 
 function fmtBytes(bytes) {
   const n = Number(bytes) || 0;
@@ -966,26 +969,65 @@ function fmtSpeed(bps) {
 
 const STEP_STATE_TEXT = { pending: "等待", active: "进行中", done: "完成", error: "失败" };
 
+function cancelSetupHide() {
+  if (setupHideTimer) {
+    clearTimeout(setupHideTimer);
+    setupHideTimer = null;
+  }
+}
+
+function scheduleSetupHide() {
+  cancelSetupHide();
+  setupHideTimer = setTimeout(() => {
+    setupHideTimer = null;
+    $("card-setup").hidden = true;
+  }, SETUP_DONE_VISIBLE_MS);
+}
+
 function renderSetup(data) {
   const card = $("card-setup");
   const info = (data && data.setup) || null;
   if (!info || info.phase === "idle") {
-    card.hidden = true;
+    cancelSetupHide();
+    setupDoneHandled = false;
     prevSetupPhase = "idle";
+    card.hidden = true;
     return;
   }
-  card.hidden = false;
-
   const phase = info.phase;
-  if (phase !== prevSetupPhase) {
-    // 只对本页面内发生的实时变化弹提示；打开页面时看到的历史状态不提醒
-    if (prevSetupPhase === "running") {
-      if (phase === "done") toast("MCC 安装完成", "ok");
-      else if (phase === "error") toast("MCC 安装失败，详情见安装进度卡", "err");
+
+  // 完成且无误：只在「本页面亲眼看到运行中→完成」时短暂展示结果再自动收起；
+  // 打开页面时就已是完成态（历史状态）的直接收起，为页面腾出空间。
+  // 失败态不收起，保持原因可见。
+  if (phase === "done") {
+    const watchedComplete = prevSetupPhase === "running"; // 本页面内运行中→完成
+    prevSetupPhase = "done";
+    if (setupDoneHandled) return; // 展示期/已收起：保持现状，不重复处理
+    setupDoneHandled = true;
+    if (watchedComplete) {
+      toast("MCC 安装完成", "ok");
+      card.hidden = false;
+      renderSetupBody(info);
+      scheduleSetupHide();
+    } else {
+      card.hidden = true;
     }
-    prevSetupPhase = phase;
+    return;
   }
 
+  // running / error：完整展示；error 保持可见直到下一轮安装
+  cancelSetupHide();
+  if (phase !== prevSetupPhase && prevSetupPhase === "running" && phase === "error") {
+    toast("MCC 安装失败，详情见安装进度卡", "err");
+  }
+  prevSetupPhase = phase;
+  setupDoneHandled = false;
+  card.hidden = false;
+  renderSetupBody(info);
+}
+
+function renderSetupBody(info) {
+  const phase = info.phase;
   const steps = info.steps || [];
   const list = $("setup-steps");
   list.innerHTML = "";
