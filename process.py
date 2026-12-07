@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import collections
-import logging
 import os
 import shutil
 import signal
@@ -18,7 +17,8 @@ import sys
 import time
 from typing import Any
 
-logger = logging.getLogger("astrbot.plugin.mcc_bot.process")
+# 上架规范：日志记录器只能来自 astrbot.api，禁止内置 logging / loguru。
+from astrbot.api import logger as astrbot_logger
 
 
 class MCCProcessManager:
@@ -31,7 +31,9 @@ class MCCProcessManager:
         log_size: int = 200,
         logger: Any = None,
     ) -> None:
-        self.log = logger if logger is not None else logging.getLogger("astrbot.plugin.mcc_bot.process")
+        # 日志记录器必须来自 astrbot.api（宿主框架在 main.py 中显式传入；
+        # 未传入时直接使用模块级导入的 astrbot logger）。
+        self.log = logger if logger is not None else astrbot_logger
         self.exe_path = exe_path
         self.config_dir = config_dir
         self._process: subprocess.Popen[bytes] | None = None

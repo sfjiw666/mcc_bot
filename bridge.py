@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 import time
 import traceback
 from collections import deque
@@ -21,7 +20,8 @@ from typing import Any, Awaitable, Callable
 
 import aiohttp
 
-logger = logging.getLogger("astrbot.plugin.mcc_bot.bridge")
+# 上架规范：日志记录器只能来自 astrbot.api，禁止内置 logging / loguru。
+from astrbot.api import logger as astrbot_logger
 
 
 class BridgeError(RuntimeError):
@@ -40,9 +40,9 @@ class MCCBridge:
         history_size: int = 300,
         logger: Any = None,
     ) -> None:
-        # The host framework supplies its own logger (AstrBot's is loguru-based);
-        # stdlib logging is only a fallback for standalone testing.
-        self.log = logger if logger is not None else logging.getLogger("astrbot.plugin.mcc_bot.bridge")
+        # 日志记录器必须来自 astrbot.api（宿主框架在 main.py 中显式传入；
+        # 未传入时直接使用模块级导入的 astrbot logger）。
+        self.log = logger if logger is not None else astrbot_logger
         self.base_url = f"http://{host}:{port}"
         self.token = token
         self.request_timeout = request_timeout

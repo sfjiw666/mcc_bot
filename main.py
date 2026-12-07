@@ -143,6 +143,30 @@ class MCBotPlugin(Star):
                             await self.bridge.reconnect_now()
                     else:
                         self._ws_down_count = 0
+                    # 托管 + 开启自动连服：会话断了(MCC 还活着)时自动重连
+                    if (
+                        self.process_mgr.is_running()
+                        and bool(self.config.get("auto_connect"))
+                        and str(self.config.get("mc_server_address") or "").strip()
+                    ):
+                        try:
+                            await self.bridge.probe(timeout=2.0)
+                            if not (self.bridge.cached_status() or {}).get("connected"):
+                                self._session_down_count = getattr(self, "_session_down_count", 0) + 1
+                                if self._session_down_count >= 3:
+                                    self._session_down_count = 0
+                                    logger.info("检测到会话断开，自动重新连接服务器")
+                                    server = str(self.config.get("mc_server_address") or "").strip()
+                                    result = await self.bridge.connect(server)
+                                    routing = (result or {}).get("result") or {}
+                                    if routing.get("action") != "CommandExecuted":
+                                        logger.warning(
+                                            f"自动重连未执行（{routing.get('action')} {routing.get('status') or ''}）"
+                                        )
+                            else:
+                                self._session_down_count = 0
+                        except Exception:
+                            pass
             except Exception as exc:  # noqa: BLE001 - 看门狗自身必须存活
                 logger.debug(f"watchdog tick error: {type(exc).__name__}: {exc}")
             await asyncio.sleep(15)
