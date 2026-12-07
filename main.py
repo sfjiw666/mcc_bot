@@ -65,6 +65,84 @@ def _file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def match_keyword(text: str, keywords: list[str]) -> str | None:
+    """返回第一个命中（大小写不敏感的子串包含）的关键词，未命中返回 None。"""
+    if not text:
+        return None
+    folded = text.casefold()
+    for keyword in keywords:
+        needle = (keyword or "").strip()
+        if needle and needle.casefold() in folded:
+            return needle
+    return None
+
+
+class ChatKeywordStore:
+    """聊天关键词监控的持久化存储（插件数据目录 keywords.json）。
+
+    关键词增删刻意不走 AstrBotConfig：保存插件配置会热重载插件（终止 MCC
+    进程再由看门狗拉起），关键词这种高频小编辑不应触发整插件重启。
+    """
+
+    def __init__(self, data_dir: str | Path) -> None:
+        self.path = Path(data_dir) / "keywords.json"
+        self.enabled = True
+        self.keywords: list[str] = []
+        self._load()
+
+    def _load(self) -> None:
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return  # 首次使用或文件损坏：按默认（空列表、启用）开始
+        self.enabled = bool(data.get("enabled", True))
+        seen: set[str] = set()
+        keywords: list[str] = []
+        for raw in data.get("keywords") or []:
+            keyword = str(raw).strip()
+            if keyword and keyword.casefold() not in seen:
+                seen.add(keyword.casefold())
+                keywords.append(keyword)
+        self.keywords = keywords
+
+    def _save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(
+            json.dumps(
+                {"enabled": self.enabled, "keywords": self.keywords},
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+    def snapshot(self) -> dict:
+        return {"enabled": self.enabled, "keywords": list(self.keywords)}
+
+    def set_enabled(self, on: bool) -> None:
+        self.enabled = bool(on)
+        self._save()
+
+    def add(self, keyword: str) -> bool:
+        cleaned = (keyword or "").strip()
+        if not cleaned:
+            return False
+        if any(cleaned.casefold() == k.casefold() for k in self.keywords):
+            return False
+        self.keywords.append(cleaned)
+        self._save()
+        return True
+
+    def remove(self, keyword: str) -> bool:
+        needle = (keyword or "").strip().casefold()
+        before = len(self.keywords)
+        self.keywords = [k for k in self.keywords if k.casefold() != needle]
+        if len(self.keywords) != before:
+            self._save()
+            return True
+        return False
+
+
 def _kill_pid(pid: int) -> None:
     """跨平台强杀进程（用于外部 MCC 实例的可靠停止）。"""
     if sys.platform.startswith("win"):
@@ -126,6 +204,8 @@ class MCBotPlugin(Star):
         self._install_task: asyncio.Task | None = None
         # 微软正版设备码状态: idle -> pending(展示设备码) -> ok(已缓存令牌)
         self.msa: dict = {"state": "idle", "url": None, "code": None, "updated_at": None}
+        # 聊天关键词监控（WebUI 可热增删，存插件数据目录，见 ChatKeywordStore）
+        self.keyword_store = ChatKeywordStore(Path(get_astrbot_plugin_data_path()) / PLUGIN_NAME)
         self._register_web_apis()
         self._wire_process_mgr(self.process_mgr)
         self._start_watchdog()
@@ -534,6 +614,9 @@ class MCBotPlugin(Star):
                 pass  # a slow viewer drops frames rather than blocking the pump
 
         etype = event.get("type")
+        # 聊天关键词监控：命中即整条转发到推送会话（QQ 等）
+        if etype == "chat":
+            await self._check_chat_keywords(event)
         # 微软设备码授权成功：MCC 进入配置/游戏阶段即代表令牌已获取并缓存。
         if (
             etype == "client_status"
@@ -573,6 +656,55 @@ class MCBotPlugin(Star):
                 await self.context.send_message(umo, chain)
             except Exception as exc:  # noqa: BLE001 - one dead session must not block others
                 logger.warning("push to %s failed: %s", umo, exc)
+
+    async def _check_chat_keywords(self, event: dict) -> None:
+        """聊天关键词监控：命中则把整条聊天转发到推送会话，并在 WebUI 事件流标记。
+
+        - 机器人自己的发言不参与匹配（转发自己说的话没有意义，也避免触发循环）
+        - 关键词命中推送独立于 push_chat 开关：开了监控就推，关掉 push_chat 不影响
+        - 未绑定推送会话时只记录日志与 WebUI 事件，不推送
+        """
+        store = self.keyword_store
+        if not store.enabled or not store.keywords:
+            return
+        sender = str(event.get("sender") or "").strip()
+        text = str(event.get("text") or "")
+        if not text:
+            return
+        own_name = str(self.config.get("mc_username") or "AstrBot").strip()
+        if sender and own_name and sender.casefold() == own_name.casefold():
+            return
+        keyword = match_keyword(text, store.keywords)
+        if keyword is None:
+            return
+
+        # WebUI 事件流同步显示命中（SSE）
+        hit_event = {
+            "type": "keyword_hit",
+            "ts": event.get("ts") or time.time() * 1000,
+            "keyword": keyword,
+            "sender": sender,
+            "text": text,
+        }
+        payload = json.dumps(hit_event, ensure_ascii=False, default=str)
+        for queue in list(self._sse_queues):
+            try:
+                queue.put_nowait(payload)
+            except asyncio.QueueFull:
+                pass
+
+        umos = list(self.config.get("push_umos") or [])
+        if not umos:
+            logger.info(f"聊天关键词「{keyword}」命中（未配置推送会话，仅记录）: {sender}: {text[:100]}")
+            return
+        push_text = f"🔑 关键词「{keyword}」命中 {f'{sender}：' if sender else ''}{text}"[:PUSH_MAX_CHARS]
+        chain = MessageChain().message(push_text)
+        for umo in umos:
+            try:
+                await self.context.send_message(umo, chain)
+                logger.info(f"聊天关键词「{keyword}」命中，已推送到会话 {umo}: {sender}: {text[:80]}")
+            except Exception as exc:  # noqa: BLE001 - 单个会话失败不影响其他
+                logger.warning(f"关键词推送会话 {umo} 失败: {exc}")
 
     def _is_admin(self, event: AstrMessageEvent) -> bool:
         if event.is_admin():
@@ -768,6 +900,50 @@ class MCBotPlugin(Star):
         """把当前会话移出游戏事件推送"""
         umos = self._bind_push_session(event.unified_msg_origin, remove=True)
         yield event.plain_result(f"✅ 已退订推送（剩余 {len(umos)} 个会话）")
+
+    @mc.command("keywords")
+    async def mc_keywords(self, event: AstrMessageEvent):
+        """查看聊天关键词监控配置"""
+        snap = self.keyword_store.snapshot()
+        if not snap["keywords"]:
+            yield event.plain_result(
+                "未设置关键词。管理员可 /mc kwadd <关键词> 添加，或在 WebUI「关键词监控」卡设置；"
+                "命中后整条聊天会推送到订阅会话（/mc bind）。"
+            )
+            return
+        umos = list(self.config.get("push_umos") or [])
+        lines = [
+            f"关键词监控{'开启' if snap['enabled'] else '已暂停'}，共 {len(snap['keywords'])} 个：",
+            "· " + "\n· ".join(snap["keywords"][:50]),
+            f"推送目标 {len(umos)} 个会话（/mc bind 绑定当前会话）",
+        ]
+        yield event.plain_result("\n".join(lines)[:PUSH_MAX_CHARS])
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @mc.command("kwadd")
+    async def mc_kwadd(self, event: AstrMessageEvent, keyword: GreedyStr):
+        """添加聊天监控关键词：/mc kwadd 收菜"""
+        cleaned = keyword.strip()
+        if not cleaned:
+            yield event.plain_result("用法：/mc kwadd <关键词>")
+            return
+        if self.keyword_store.add(cleaned):
+            yield event.plain_result(
+                f"✅ 已添加关键词「{cleaned}」（共 {len(self.keyword_store.keywords)} 个），"
+                "命中后整条聊天推送到订阅会话"
+            )
+        else:
+            yield event.plain_result("该关键词已存在")
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @mc.command("kwdel")
+    async def mc_kwdel(self, event: AstrMessageEvent, keyword: GreedyStr):
+        """删除聊天监控关键词：/mc kwdel 收菜"""
+        cleaned = keyword.strip()
+        if self.keyword_store.remove(cleaned):
+            yield event.plain_result(f"✅ 已删除关键词「{cleaned}」（剩 {len(self.keyword_store.keywords)} 个）")
+        else:
+            yield event.plain_result("未找到该关键词")
 
     @mc.command("goto")
     async def mc_goto(self, event: AstrMessageEvent, x: float, y: float, z: float, range_: int = 0):
@@ -975,6 +1151,8 @@ class MCBotPlugin(Star):
         register(f"{prefix}/process_logs", self.api_process_logs, ["GET"], "MCC 进程日志")
         register(f"{prefix}/setup", self.api_setup, ["GET"], "MCC 自动安装进度")
         register(f"{prefix}/push_sessions", self.api_push_sessions, ["GET"], "推送会话列表")
+        register(f"{prefix}/keywords", self.api_keywords, ["GET"], "聊天关键词监控配置")
+        register(f"{prefix}/keywords", self.api_keywords_post, ["POST"], "增删聊天关键词/开关")
         register(f"{prefix}/msa", self.api_msa, ["GET"], "微软正版登录状态")
         register(f"{prefix}/account", self.api_account, ["POST"], "设置登录方式并重启 MCC")
         register(f"{prefix}/msa_logout", self.api_msa_logout, ["POST"], "清除正版令牌缓存并重新授权")
@@ -1190,6 +1368,29 @@ class MCBotPlugin(Star):
 
     async def api_push_sessions(self):
         return json_response({"sessions": list(self.config.get("push_umos") or [])})
+
+    async def api_keywords(self):
+        return json_response(self.keyword_store.snapshot())
+
+    async def api_keywords_post(self):
+        payload = await request.json(default={})
+        action = str(payload.get("action") or "").strip()
+        if action == "set_enabled":
+            self.keyword_store.set_enabled(bool(payload.get("enabled")))
+        elif action == "add":
+            keyword = str(payload.get("keyword") or "")
+            if not keyword.strip():
+                return error_response("keyword is required", status_code=400)
+            if not self.keyword_store.add(keyword):
+                return json_response({"ok": False, "error": "关键词已存在或为空"})
+        elif action == "remove":
+            keyword = str(payload.get("keyword") or "")
+            if not self.keyword_store.remove(keyword):
+                return json_response({"ok": False, "error": "关键词不存在"})
+        else:
+            return error_response("action must be set_enabled|add|remove", status_code=400)
+        logger.info(f"聊天关键词监控已更新: {self.keyword_store.snapshot()}")
+        return json_response({"ok": True, **self.keyword_store.snapshot()})
 
     async def api_msa(self):
         return json_response(

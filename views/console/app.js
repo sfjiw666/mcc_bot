@@ -15,6 +15,8 @@ const state = {
   sseId: null,
   statusSeq: 0,
   lastStatus: null,
+  keywords: [],
+  keywordsEnabled: true,
 };
 
 function toast(text, kind = "") {
@@ -204,6 +206,12 @@ function esc(text) {
   })[c]);
 }
 
+function keywordHit(text) {
+  if (!state.keywordsEnabled || !state.keywords.length) return false;
+  const t = String(text ?? "").toLowerCase();
+  return state.keywords.some((k) => t.includes(String(k).toLowerCase()));
+}
+
 function renderChat(lines) {
   const box = $("chat-log");
   if (!lines || !lines.length) {
@@ -213,7 +221,8 @@ function renderChat(lines) {
   box.innerHTML = lines
     .map((l) => {
       const t = l.ts ? new Date(l.ts).toLocaleTimeString() : "";
-      const kind = l.kind === "System" ? "sys" : "chat";
+      const hit = keywordHit(l.text) ? " hit" : "";
+      const kind = (l.kind === "System" ? "sys" : "chat") + hit;
       return `<div class="${kind}"><span class="t">${t}</span>${esc(l.text)}</div>`;
     })
     .join("");
@@ -224,7 +233,7 @@ function pushChatLine(line) {
   const box = $("chat-log");
   if (box.querySelector(".placeholder")) box.innerHTML = "";
   const div = document.createElement("div");
-  div.className = line.kind === "System" ? "sys" : "chat";
+  div.className = (line.kind === "System" ? "sys" : "chat") + (keywordHit(line.text) ? " hit" : "");
   const t = document.createElement("span");
   t.className = "t";
   t.textContent = new Date(line.ts || Date.now()).toLocaleTimeString();
@@ -244,12 +253,15 @@ function fmtEvent(ev) {
   else if (ev.type === "gamemode") text = `游戏模式 → ${ev.gamemode}`;
   else if (ev.type === "death") text = "机器人死亡了";
   else if (ev.type === "respawned") text = "机器人重生了";
+  else if (ev.type === "keyword_hit")
+    text = `关键词「${ev.keyword}」命中：${ev.sender ? ev.sender + "：" : ""}${ev.text}`;
   return { t, text };
 }
 
 function pushEvent(ev) {
   const list = $("event-list");
   const li = document.createElement("li");
+  if (ev.type === "keyword_hit") li.className = "kw";
   const info = fmtEvent(ev);
   const time = document.createElement("time");
   time.textContent = info.t;
@@ -567,6 +579,70 @@ function bindMsaUi() {
   });
 }
 
+// ================= 关键词监控 =================
+
+function renderKeywords(snap) {
+  state.keywordsEnabled = !!(snap && snap.enabled);
+  state.keywords = (snap && snap.keywords) || [];
+  $("kw-enabled").checked = state.keywordsEnabled;
+  const chips = $("kw-chips");
+  chips.innerHTML = "";
+  if (!state.keywords.length) {
+    chips.innerHTML = '<span style="color: var(--muted)">未设置关键词</span>';
+    return;
+  }
+  for (const kw of state.keywords) {
+    const chip = document.createElement("span");
+    chip.className = "kw-chip";
+    const name = document.createElement("span");
+    name.textContent = kw;
+    const del = document.createElement("button");
+    del.className = "small";
+    del.textContent = "删除";
+    del.title = "删除该关键词";
+    del.addEventListener("click", async () => {
+      const r = await apiPost("keywords", { action: "remove", keyword: kw });
+      if (r && r.ok === false) toast(r.error || "删除失败", "err");
+      await refreshKeywords();
+    });
+    chip.appendChild(name);
+    chip.appendChild(del);
+    chips.appendChild(chip);
+  }
+}
+
+async function refreshKeywords() {
+  // 关键词变更频率低，仅页面加载与本地修改后拉取
+  try {
+    renderKeywords(await bridge.apiGet("keywords"));
+  } catch (e) { /* 轮询失败静默 */ }
+}
+
+function bindKeywordsUi() {
+  $("btn-kw-add").addEventListener("click", async () => {
+    const keyword = $("in-keyword").value.trim();
+    if (!keyword) {
+      toast("请输入关键词", "err");
+      return;
+    }
+    const r = await apiPost("keywords", { action: "add", keyword });
+    if (r && r.ok === false) toast(r.error || "添加失败", "err");
+    else {
+      $("in-keyword").value = "";
+      toast("关键词已添加", "ok");
+    }
+    await refreshKeywords();
+  });
+  $("in-keyword").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") $("btn-kw-add").click();
+  });
+  $("kw-enabled").addEventListener("change", async (e) => {
+    await apiPost("keywords", { action: "set_enabled", enabled: e.target.checked });
+    toast(e.target.checked ? "关键词监控已开启" : "关键词监控已暂停", "ok");
+    await refreshKeywords();
+  });
+}
+
 // ================= MCC 安装进度 =================
 
 let setupPollTimer = null;
@@ -749,6 +825,7 @@ async function init() {
   await bridge.ready();
   bindUi();
   bindMsaUi();
+  bindKeywordsUi();
   renderHotbar(0);
 
   // 首次全量加载
@@ -759,6 +836,7 @@ async function init() {
     renderChat((await apiGet("chatlog", { limit: 50 })).lines || []);
     renderInventory(await apiGet("inventory"));
     renderProcessLogs((await apiGet("process_logs", { limit: 80 })).lines || []);
+    await refreshKeywords();
   } catch (e) {
     // apiGet 已 toast；保持界面可用
   }

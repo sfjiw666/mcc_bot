@@ -86,6 +86,20 @@
               <button id="btn-refresh-inv">刷新背包</button>
             </div>
           </div>
+
+          <div class="card" id="card-keywords">
+            <h2>关键词监控 <span class="hint">游戏聊天命中即整条推送到「推送会话」</span></h2>
+            <div class="row">
+              <label class="kw-toggle"><input type="checkbox" id="kw-enabled" /> 启用</label>
+              <input type="text" id="in-keyword" placeholder="输入关键词，如：收菜 / 出售 / boss" style="flex: 1" />
+              <button id="btn-kw-add" class="primary">添加</button>
+            </div>
+            <div class="kw-chips" id="kw-chips"><span style="color: var(--muted)">未设置关键词</span></div>
+            <div class="msa-hint" style="margin-top: 8px">
+              命中后该条聊天会原样推送到推送会话（/mc bind 绑定，或在插件配置「推送会话」添加）；
+              机器人自己的发言不参与匹配。也可用 /mc kwadd、/mc kwdel、/mc keywords 在聊天平台管理。
+            </div>
+          </div>
         </div>
 
         <!-- ============ 右列 ============ -->
