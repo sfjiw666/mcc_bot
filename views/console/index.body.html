@@ -90,6 +90,17 @@
 
         <!-- ============ 右列 ============ -->
         <div>
+          <div class="card" id="card-setup" hidden>
+            <h2>MCC 安装进度 <span class="hint" id="setup-hint">下载 · 解压 · 配置 · 插件 · 启动</span></h2>
+            <ul class="steps" id="setup-steps"></ul>
+            <div class="setup-progress" id="setup-progress" hidden>
+              <div class="bar dl"><i id="setup-bar"></i></div>
+              <span class="setup-pct" id="setup-pct">-</span>
+            </div>
+            <div class="setup-detail" id="setup-detail" hidden></div>
+            <div class="msa-err" id="setup-error" hidden></div>
+          </div>
+
           <div class="card" id="card-msa" hidden>
             <h2>微软正版登录 <span class="hint">设备码授权 · 令牌自动缓存</span></h2>
             <div id="msa-body">

@@ -121,6 +121,9 @@ class MCBotPlugin(Star):
         self._ws_down_count = 0
         self._external_mcc = False
         self._watchdog_task: asyncio.Task | None = None
+        # 自动安装：跨调用的 setup 实例（携带可视化安装进度）与并发保护。
+        self._setup: MCCAutoSetup | None = None
+        self._install_task: asyncio.Task | None = None
         # 微软正版设备码状态: idle -> pending(展示设备码) -> ok(已缓存令牌)
         self.msa: dict = {"state": "idle", "url": None, "code": None, "updated_at": None}
         self._register_web_apis()
@@ -230,16 +233,26 @@ class MCBotPlugin(Star):
         return cur_kind != want_kind or cur_user != want_user
 
     def _make_setup(self) -> MCCAutoSetup:
-        """持久化数据固定在 AstrBot 插件数据目录内，禁止任何外部路径。"""
-        base = Path(get_astrbot_plugin_data_path())
-        return MCCAutoSetup(
-            logger=logger,
-            data_dir=base / PLUGIN_NAME,
-            username=str(self.config.get("mc_username") or "AstrBot"),
-            download_url=str(self.config.get("mcc_download_url") or ""),
-            bundled_bridge_dir=Path(__file__).parent / "mcc_remote_bridge",
-            account_kind=str(self.config.get("account_kind") or "offline"),
+        """持久化数据固定在 AstrBot 插件数据目录内，禁止任何外部路径。
+
+        setup 实例跨调用复用（安装进度状态挂在它身上），配置项每次按最新值刷新。
+        """
+        if self._setup is None:
+            base = Path(get_astrbot_plugin_data_path())
+            self._setup = MCCAutoSetup(
+                logger=logger,
+                data_dir=base / PLUGIN_NAME,
+                bundled_bridge_dir=Path(__file__).parent / "mcc_remote_bridge",
+            )
+        self._setup.username = str(self.config.get("mc_username") or "AstrBot").strip() or "AstrBot"
+        self._setup.download_url = str(self.config.get("mcc_download_url") or "").strip()
+        self._setup.account_kind = (
+            "microsoft" if str(self.config.get("account_kind") or "offline") == "microsoft" else "offline"
         )
+        return self._setup
+
+    def _install_running(self) -> bool:
+        return self._install_task is not None and not self._install_task.done()
 
     def _wire_process_mgr(self, mgr: MCCProcessManager) -> None:
         """挂接 MCC 控制台行回调（process_mgr 可能在自动安装后被替换）。"""
@@ -360,9 +373,9 @@ class MCBotPlugin(Star):
             self._wire_process_mgr(self.process_mgr)
             logger.info("MCC 托管能力已就绪（当前为外部实例，可通过控制台停止/重启）")
 
-    async def _start_managed_process(self) -> None:
+    async def _start_managed_process(self) -> dict:
         if self.process_mgr.is_running():
-            return
+            return {"ok": True, "pid": self.process_mgr._process.pid if self.process_mgr._process else None}
         result = await self.process_mgr.start()
         if result.get("ok"):
             self._expect_mcc = True
@@ -370,6 +383,7 @@ class MCBotPlugin(Star):
             asyncio.create_task(self._kick_bridge_after_mcc_start())
         else:
             logger.warning(f"MCC 进程启动失败: {result.get('error')}")
+        return result
 
     async def _kick_bridge_after_mcc_start(self) -> None:
         """MCC 启动后立即探活并让桥接 WS 马上连上（不等重试退避）。"""
@@ -383,24 +397,37 @@ class MCBotPlugin(Star):
                 continue
 
     async def _auto_setup_and_start(self) -> None:
+        # 并发保护：watchdog / WebUI / 首启可能同时触发，同一时间只跑一轮安装。
+        if self._install_running():
+            logger.info("MCC 自动安装已在进行中，忽略重复触发")
+            return
+        self._install_task = asyncio.current_task()
         setup = self._make_setup()
+        setup.begin_install()
         try:
             await setup.download_release()
             paths = await setup.ensure_ready()
         except Exception as exc:
+            setup.fail_install(f"{type(exc).__name__}: {exc}")
             logger.error(
                 f"MCC 自动安装失败: {type(exc).__name__}: {exc}"
                 "（请检查服务器能否访问 GitHub；或在插件配置里手动填写 MCC 路径并开启托管模式）"
             )
             return
 
+        setup.mark_step("start", "active")
         self.process_mgr = MCCProcessManager(
             exe_path=paths["exe_path"],
             config_dir=paths["config_dir"],
             logger=logger,
         )
         self._wire_process_mgr(self.process_mgr)
-        await self._start_managed_process()
+        result = await self._start_managed_process()
+        if result.get("ok"):
+            setup.mark_step("start", "done", f"pid {result.get('pid') or '?'}")
+            setup.complete_install("MCC 已就绪，等待桥接连接")
+        else:
+            setup.fail_install(str(result.get("error") or "MCC 进程启动失败"))
         asyncio.create_task(
             self._register_bridge_plugin(
                 Path(paths["plugins_dir"]),
@@ -457,32 +484,7 @@ class MCBotPlugin(Star):
         return match.group(1) if match else ""
 
     async def _auto_connect_when_ready(self, server: str) -> None:
-        for _ in range(120):
-            try:
-                await self.bridge.probe(timeout=2.0)
-                break
-            except Exception:
-                await asyncio.sleep(1)
-        else:
-            logger.warning("MCC 桥接长时间未就绪，自动连接服务器已取消")
-            return
-        for attempt in range(1, 13):
-            try:
-                result = await self.bridge.connect(server)
-                routing = (result or {}).get("result") or {}
-                if routing.get("action") == "CommandExecuted":
-                    logger.info(f"MCC 已自动连接服务器: {server}")
-                    return
-                logger.info(
-                    f"MCC 自动连接第 {attempt} 次尝试未执行（{routing.get('action')}"
-                    f" {routing.get('status') or ''}），稍后重试"
-                )
-            except BridgeError:
-                pass  # MCC 正在重启或桥接未就绪，继续重试
-            await asyncio.sleep(5)
-        logger.warning("MCC 自动连接服务器多次尝试后仍未成功，可稍后手动 /mc connect")
-
-    async def _auto_connect_when_ready(self, server: str) -> None:
+        """等桥接就绪后发起一次连接（会话级重试由看门狗的自动重连负责）。"""
         for _ in range(120):
             try:
                 await self.bridge.probe(timeout=2.0)
@@ -503,6 +505,9 @@ class MCBotPlugin(Star):
         if self._watchdog_task is not None:
             self._watchdog_task.cancel()
             self._watchdog_task = None
+        if self._install_task is not None and not self._install_task.done():
+            self._install_task.cancel()
+            self._install_task = None
         await self.bridge.stop()
         # 关闭/重载插件时终止托管的 MCC 进程，避免后台孤儿进程。
         # （重载场景：新实例的看门狗会自动重新拉起 MCC 并恢复桥接/会话。）
@@ -968,6 +973,7 @@ class MCBotPlugin(Star):
         register(f"{prefix}/action", self.api_action, ["POST"], "游戏动作(look/move/nav/...)")
         register(f"{prefix}/process", self.api_process, ["POST"], "MCC 进程控制")
         register(f"{prefix}/process_logs", self.api_process_logs, ["GET"], "MCC 进程日志")
+        register(f"{prefix}/setup", self.api_setup, ["GET"], "MCC 自动安装进度")
         register(f"{prefix}/push_sessions", self.api_push_sessions, ["GET"], "推送会话列表")
         register(f"{prefix}/msa", self.api_msa, ["GET"], "微软正版登录状态")
         register(f"{prefix}/account", self.api_account, ["POST"], "设置登录方式并重启 MCC")
@@ -1118,9 +1124,11 @@ class MCBotPlugin(Star):
                 return json_response({"ok": False, "error": "MCC 已在运行"})
             if external_alive:
                 return json_response({"ok": False, "error": "MCC 已在运行（外部实例）"})
+            if self._install_running():
+                return json_response({"ok": True, "pid": None, "message": "MCC 安装进行中，请查看「MCC 安装进度」卡片"})
             if not self.process_mgr.is_configured() and bool(self.config.get("auto_setup_mcc", True)):
                 asyncio.create_task(self._auto_setup_and_start())
-                return json_response({"ok": True, "pid": None, "message": "正在自动下载并启动 MCC（首次需要联网下载）"})
+                return json_response({"ok": True, "pid": None, "message": "正在自动下载并启动 MCC（可在「MCC 安装进度」卡查看进展）"})
             result = await self.process_mgr.start()
             if result.get("ok"):
                 self._expect_mcc = True
@@ -1174,6 +1182,11 @@ class MCBotPlugin(Star):
     async def api_process_logs(self):
         limit = request.query.get("limit", 80, type=int)
         return json_response({"lines": self.process_mgr.recent_logs(limit)})
+
+    async def api_setup(self):
+        """MCC 自动安装进度（步骤列表 + 下载/解压字节进度 + 错误信息）。"""
+        progress = self._setup.progress if self._setup is not None else None
+        return json_response({"setup": progress, "installing": self._install_running()})
 
     async def api_push_sessions(self):
         return json_response({"sessions": list(self.config.get("push_umos") or [])})

@@ -21,8 +21,10 @@ import os
 import shutil
 import sys
 import tarfile
+import time
 import zipfile
 from pathlib import Path
+from typing import Any
 
 import aiohttp
 
@@ -36,6 +38,41 @@ BUNDLED_RUNTIME_BASE = (
     "https://github.com/sfjiw666/mcc_bot/releases/download/mcc-runtime"
 )
 BRIDGE_PLUGIN_ID = "mcc-remote-bridge"
+
+# 安装流程的固定步骤（key, 展示名）。download/extract/config/plugin 由本模块推进，
+# start（启动 MCC 进程）由调用方在进程拉起后标记。
+INSTALL_STEPS: list[tuple[str, str]] = [
+    ("download", "下载 MCC 运行包"),
+    ("extract", "解压 MCC"),
+    ("config", "生成配置"),
+    ("plugin", "安装桥接插件"),
+    ("start", "启动 MCC 进程"),
+]
+
+# 下载/解压进度刷新节流（秒）：进度字典更新本身便宜，但高频写没必要。
+PROGRESS_FLUSH_INTERVAL = 0.2
+
+
+def _fresh_counters() -> dict[str, Any]:
+    return {"done": 0, "total": 0, "percent": None}
+
+
+def _fresh_progress() -> dict[str, Any]:
+    return {
+        "phase": "idle",  # idle | running | done | error
+        "current": None,  # 进行中的步骤 key
+        "message": "",
+        "error": None,
+        "steps": [
+            {"key": key, "label": label, "state": "pending", "detail": ""}
+            for key, label in INSTALL_STEPS
+        ],
+        "download": {**_fresh_counters(), "speed_bps": None, "source": "", "file": ""},
+        "extract": _fresh_counters(),
+        "started_at": None,
+        "finished_at": None,
+        "updated_at": None,
+    }
 
 
 def platform_asset() -> tuple[str, str]:
@@ -74,6 +111,86 @@ class MCCAutoSetup:
         self.config_dir = self.root / "configurations"
         self.plugins_dir = self.root / "plugins"
         self.download_dir = self.root / "downloads"
+        # 可视化安装进度（跨线程读写的普通 dict：只做字段级赋值，GIL 保证原子性）
+        self.progress = _fresh_progress()
+
+    # ------------------------------------------------------------- progress
+
+    def begin_install(self) -> None:
+        """开始一轮安装：重置进度并进入 running（由安装入口调用，避免日常
+        ensure_ready 把进度卡误点亮）。"""
+        self.progress = _fresh_progress()
+        self.progress["phase"] = "running"
+        self.progress["message"] = "开始安装 MCC"
+        self.progress["started_at"] = time.time() * 1000
+        self.progress["updated_at"] = time.time() * 1000
+
+    def mark_step(self, key: str, state: str, detail: str = "") -> None:
+        """推进某个安装步骤（仅 running 阶段生效；日常调用是无害的空操作）。"""
+        if self.progress["phase"] != "running":
+            return
+        for step in self.progress["steps"]:
+            if step["key"] == key:
+                step["state"] = state
+                step["detail"] = detail
+        active = next((s["key"] for s in self.progress["steps"] if s["state"] == "active"), None)
+        self.progress["current"] = active
+        step_label = next((s["label"] for s in self.progress["steps"] if s["key"] == key), key)
+        if state == "active":
+            self.progress["message"] = f"{step_label}{('：' + detail) if detail else ''}…"
+        elif state == "done":
+            self.progress["message"] = f"{step_label}完成{('：' + detail) if detail else ''}"
+        elif state == "error":
+            self.progress["message"] = f"{step_label}失败{('：' + detail) if detail else ''}"
+        self.progress["updated_at"] = time.time() * 1000
+
+    def complete_install(self, message: str = "安装完成") -> None:
+        if self.progress["phase"] != "running":
+            return
+        now = time.time() * 1000
+        self.progress["phase"] = "done"
+        self.progress["message"] = message
+        self.progress["current"] = None
+        self.progress["finished_at"] = now
+        self.progress["updated_at"] = now
+
+    def fail_install(self, error: str) -> None:
+        if self.progress["phase"] != "running":
+            return
+        now = time.time() * 1000
+        for step in self.progress["steps"]:
+            if step["state"] == "active":
+                step["state"] = "error"
+        self.progress["phase"] = "error"
+        self.progress["current"] = None
+        self.progress["message"] = "安装失败"
+        self.progress["error"] = error
+        self.progress["finished_at"] = now
+        self.progress["updated_at"] = now
+
+    def _flush_download(self, source: str = "", file: str = "", final: bool = False) -> None:
+        dl = self.progress["download"]
+        if source:
+            dl["source"] = source
+        if file:
+            dl["file"] = file
+        done, total = int(dl["done"]), int(dl["total"])
+        dl["percent"] = round(done * 100 / total, 1) if total > 0 else None
+        started = dl.get("_started")
+        if started:
+            elapsed = max(time.time() - started, 0.001)
+            dl["speed_bps"] = round(done / elapsed, 0)
+        if final:
+            dl.pop("_started", None)
+        self.progress["updated_at"] = time.time() * 1000
+
+    def _flush_extract(self, done: int, total: int, final: bool = False) -> None:
+        ex = self.progress["extract"]
+        ex["done"], ex["total"] = done, total
+        ex["percent"] = round(done * 100 / total, 1) if total > 0 else None
+        if final:
+            ex.pop("_last_flush", None)
+        self.progress["updated_at"] = time.time() * 1000
 
     # ------------------------------------------------------------- public
 
@@ -118,6 +235,8 @@ class MCCAutoSetup:
         if exe is None or not exe.exists():
             self._extract_release()
             exe = self.exe_path()
+        else:
+            self.mark_step("extract", "done", "MCC 已存在，跳过解压")
         if exe is None or not exe.exists():
             try:
                 listing = ", ".join(p.name for p in list(self.mcc_dir.iterdir())[:8]) or "(空)"
@@ -148,14 +267,43 @@ class MCCAutoSetup:
             raise FileNotFoundError(
                 f"MCC 发行包尚未缓存: {archive}（下载由插件异步执行，首次需要联网）"
             )
+        self.mark_step("extract", "active", archive.name)
         self.log.info(f"MCC auto-setup: 解压 {archive.name} -> {self.mcc_dir}")
+        count = self._extract_archive(archive, kind)
+        self._flush_extract(count, count, final=True)
+        self.mark_step("extract", "done", f"{count} 个文件 -> {self.mcc_dir}")
+        self.log.info(f"MCC auto-setup: 解压完成（{count} 个文件）")
+
+    def _extract_archive(self, archive: Path, kind: str) -> int:
+        """逐成员解压并刷新进度（与 extractall 同样的路径净化逻辑），返回文件数。"""
+        done = 0
+        total = 0
         if kind == "zip":
             with zipfile.ZipFile(archive) as zf:
-                zf.extractall(self.mcc_dir)
+                members = [m for m in zf.infolist() if not m.is_dir()]
+                total = len(members)
+                self._flush_extract(0, total)
+                for member in members:
+                    zf.extract(member, self.mcc_dir)
+                    done += 1
+                    self._flush_extract_throttled(done, total)
         else:
             with tarfile.open(archive, "r:gz") as tf:
-                tf.extractall(self.mcc_dir)
-        self.log.info("MCC auto-setup: 解压完成")
+                members = [m for m in tf.getmembers() if m.isfile()]
+                total = len(members)
+                self._flush_extract(0, total)
+                for member in members:
+                    tf.extract(member, self.mcc_dir)
+                    done += 1
+                    self._flush_extract_throttled(done, total)
+        return done
+
+    def _flush_extract_throttled(self, done: int, total: int) -> None:
+        last = self.progress["extract"].get("_last_flush", 0.0)
+        now = time.time()
+        if now - last >= PROGRESS_FLUSH_INTERVAL or done >= total:
+            self.progress["extract"]["_last_flush"] = now
+            self._flush_extract(done, total, final=done >= total)
 
     async def download_release(self) -> Path:
         """Download the platform release archive into the cache dir.
@@ -166,6 +314,12 @@ class MCCAutoSetup:
         self.download_dir.mkdir(parents=True, exist_ok=True)
         archive = self.download_dir / asset
         if archive.exists() and archive.stat().st_size > 0:
+            self.mark_step("download", "done", f"已缓存 {archive.name}，跳过下载")
+            self.progress["download"].update(
+                {"file": archive.name, "source": "本地缓存", "total": archive.stat().st_size,
+                 "done": archive.stat().st_size, "percent": 100.0, "speed_bps": None}
+            )
+            self.progress["updated_at"] = time.time() * 1000
             return archive
 
         urls = []
@@ -179,17 +333,30 @@ class MCCAutoSetup:
         async with aiohttp.ClientSession(timeout=timeout) as session:
             for label, url in urls:
                 try:
+                    self.mark_step("download", "active", f"下载源：{label}")
                     self.log.info(f"MCC auto-setup: 开始下载（{label}）{url}")
+                    self.progress["download"].update(
+                        {"source": label, "file": asset, "done": 0, "total": 0,
+                         "percent": None, "speed_bps": None, "_started": time.time()}
+                    )
+                    self.progress["updated_at"] = time.time() * 1000
                     async with session.get(url) as resp:
                         resp.raise_for_status()
                         total = int(resp.headers.get("Content-Length") or 0)
                         done = 0
                         last_report = 0
+                        last_flush = 0.0
                         tmp = archive.with_suffix(archive.suffix + ".part")
                         with open(tmp, "wb") as fh:
                             async for chunk in resp.content.iter_chunked(256 * 1024):
                                 fh.write(chunk)
                                 done += len(chunk)
+                                now = time.time()
+                                if now - last_flush >= PROGRESS_FLUSH_INTERVAL:
+                                    last_flush = now
+                                    self.progress["download"]["done"] = done
+                                    self.progress["download"]["total"] = total
+                                    self._flush_download()
                                 if total and done - last_report >= 10 * 1024 * 1024:
                                     last_report = done
                                     self.log.info(
@@ -198,14 +365,25 @@ class MCCAutoSetup:
                         if total and done < total:
                             raise IOError(f"下载不完整: {done}/{total} 字节")
                         tmp.replace(archive)
+                    self.progress["download"]["done"] = done
+                    self.progress["download"]["total"] = total or done
+                    self._flush_download(final=True)
+                    self.mark_step("download", "done", f"{self._fmt_mb(done)}（来源：{label}）")
                     self.log.info(f"MCC auto-setup: 下载完成 -> {archive}")
                     return archive
                 except Exception as exc:  # noqa: BLE001 - 换下一个源继续
                     last_error = exc
+                    self.mark_step(
+                        "download", "active", f"下载源不可用（{label}）：{type(exc).__name__}，尝试下一个源"
+                    )
                     self.log.warning(
                         f"MCC auto-setup: 下载源不可用（{label}）: {type(exc).__name__}: {exc}"
                     )
         raise last_error if last_error else IOError("所有下载源均失败")
+
+    @staticmethod
+    def _fmt_mb(num_bytes: float) -> str:
+        return f"{num_bytes / (1024 * 1024):.1f} MB"
 
     def _write_configs(self) -> None:
         host, port = "localhost", 25565
@@ -244,6 +422,7 @@ class MCCAutoSetup:
                 "ShowEffectMessages = true\n",
                 encoding="utf-8",
             )
+        self.mark_step("config", "done", str(self.config_dir))
         self.log.info(f"MCC auto-setup: 配置已生成于 {self.config_dir}")
 
     def write_account_config(self) -> None:
@@ -296,6 +475,7 @@ class MCCAutoSetup:
         同版本覆盖（"must release a new version"），版本化重装是唯一可靠刷新方式。
         """
         if self.bundled_bridge_dir is None or not self.bundled_bridge_dir.is_dir():
+            self.mark_step("plugin", "error", "未找到随插件附带的源码包，需手动放入 MCC plugins 目录")
             self.log.warning(
                 "MCC auto-setup: 未找到随插件附带的 mcc_remote_bridge 源码包，"
                 "桥接插件需要手动放入 MCC 的 plugins 目录"
@@ -339,10 +519,14 @@ class MCCAutoSetup:
             if bundled_cs.exists() and installed_cs.exists():
                 needs_copy = _file_digest(bundled_cs) != _file_digest(installed_cs)
         if needs_copy:
+            self.mark_step("plugin", "active", "复制源码包到 MCC plugins 目录")
             if target.exists():
                 shutil.rmtree(target, ignore_errors=True)
             shutil.copytree(self.bundled_bridge_dir, target)
+            self.mark_step("plugin", "done", f"已安装到 {target}")
             self.log.info(f"MCC auto-setup: 桥接插件已安装到 {target}")
+        else:
+            self.mark_step("plugin", "done", "桥接插件已是最新，跳过复制")
 
     @staticmethod
     def _read_manifest_version(manifest: Path) -> str:

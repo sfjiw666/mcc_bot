@@ -567,6 +567,130 @@ function bindMsaUi() {
   });
 }
 
+// ================= MCC 安装进度 =================
+
+let setupPollTimer = null;
+let prevSetupPhase = "idle";
+
+function fmtBytes(bytes) {
+  const n = Number(bytes) || 0;
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${Math.max(1, Math.round(n / 1024))} KB`;
+}
+
+function fmtSpeed(bps) {
+  const mb = (Number(bps) || 0) / (1024 * 1024);
+  if (mb >= 0.1) return `${mb.toFixed(1)} MB/s`;
+  return `${Math.max(1, Math.round((Number(bps) || 0) / 1024))} KB/s`;
+}
+
+const STEP_STATE_TEXT = { pending: "等待", active: "进行中", done: "完成", error: "失败" };
+
+function renderSetup(data) {
+  const card = $("card-setup");
+  const info = (data && data.setup) || null;
+  if (!info || info.phase === "idle") {
+    card.hidden = true;
+    prevSetupPhase = "idle";
+    return;
+  }
+  card.hidden = false;
+
+  const phase = info.phase;
+  if (phase !== prevSetupPhase) {
+    // 只对本页面内发生的实时变化弹提示；打开页面时看到的历史状态不提醒
+    if (prevSetupPhase === "running") {
+      if (phase === "done") toast("MCC 安装完成", "ok");
+      else if (phase === "error") toast("MCC 安装失败，详情见安装进度卡", "err");
+    }
+    prevSetupPhase = phase;
+  }
+
+  const steps = info.steps || [];
+  const list = $("setup-steps");
+  list.innerHTML = "";
+  for (const s of steps) {
+    const li = document.createElement("li");
+    li.className = `step ${s.state}`;
+    const tag = document.createElement("span");
+    tag.className = "step-state";
+    tag.textContent = STEP_STATE_TEXT[s.state] || s.state;
+    const name = document.createElement("span");
+    name.className = "step-name";
+    name.textContent = s.label;
+    const detail = document.createElement("span");
+    detail.className = "step-detail";
+    detail.textContent = s.detail || "";
+    li.appendChild(tag);
+    li.appendChild(name);
+    li.appendChild(detail);
+    list.appendChild(li);
+  }
+
+  // 进度条：下载阶段显示字节进度，解压阶段显示文件数进度，其余阶段隐藏
+  const row = $("setup-progress");
+  const detailBox = $("setup-detail");
+  const dl = info.download || {};
+  const ex = info.extract || {};
+  let percent = null;
+  let detailText = "";
+  if (phase === "running" && info.current === "download") {
+    percent = dl.percent;
+    detailText = dl.total
+      ? `${fmtBytes(dl.done)} / ${fmtBytes(dl.total)} · ${fmtSpeed(dl.speed_bps)} · ${dl.source || ""}`
+      : `已下载 ${fmtBytes(dl.done)} · ${dl.source || ""}`;
+  } else if (phase === "running" && info.current === "extract") {
+    percent = ex.total ? Math.round((ex.done * 100) / ex.total) : null;
+    detailText = `解压 ${ex.done}/${ex.total} 个文件`;
+  }
+
+  const bar = $("setup-bar");
+  if (phase === "running" && (percent != null || info.current === "download" || info.current === "extract")) {
+    row.hidden = false;
+    if (percent == null) {
+      bar.classList.add("indeterminate");
+      bar.style.width = "100%";
+      $("setup-pct").textContent = "…";
+    } else {
+      bar.classList.remove("indeterminate");
+      bar.style.width = `${Math.max(2, Math.min(100, percent))}%`;
+      $("setup-pct").textContent = `${percent}%`;
+    }
+    detailBox.hidden = false;
+    detailBox.textContent = detailText;
+  } else {
+    row.hidden = true;
+    detailBox.hidden = !info.message;
+    detailBox.textContent = info.message || "";
+  }
+
+  const errBox = $("setup-error");
+  if (phase === "error") {
+    errBox.hidden = false;
+    errBox.textContent =
+      "安装失败：" + (info.error || "未知错误") +
+      "。请检查服务器到 GitHub 的网络连通性；也可在插件配置里填写镜像直链后点「启动」重试。";
+  } else {
+    errBox.hidden = true;
+  }
+}
+
+async function pollSetup() {
+  // 轮询失败不打扰用户（用裸 bridge 调用，避免 apiGet 的 toast 刷屏）
+  try {
+    const data = await bridge.apiGet("setup");
+    renderSetup(data);
+    scheduleSetupPoll(data && data.setup && data.setup.phase === "running" ? 1000 : 5000);
+  } catch (e) {
+    scheduleSetupPoll(8000);
+  }
+}
+
+function scheduleSetupPoll(delay) {
+  if (setupPollTimer) clearTimeout(setupPollTimer);
+  setupPollTimer = setTimeout(pollSetup, delay);
+}
+
 // ================= 初始化 =================
 
 let procStateCache = {};
@@ -599,6 +723,7 @@ async function init() {
 
   await startSse();
   pollMsa();
+  pollSetup();
   setInterval(async () => {
     try {
       const data = await apiGet("status");
