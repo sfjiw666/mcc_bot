@@ -278,18 +278,34 @@ class MCBotPlugin(Star):
                     ):
                         try:
                             await self.bridge.probe(timeout=2.0)
-                            if not (self.bridge.cached_status() or {}).get("connected"):
-                                self._session_down_count = getattr(self, "_session_down_count", 0) + 1
-                                if self._session_down_count >= 3:
+                            status_now = self.bridge.cached_status() or {}
+                            if not status_now.get("connected"):
+                                # 正在等待微软授权 / MCC 连接流程进行中时绝不发新连接：
+                                # 每一次新的 connect 都会取消 MCC 正在进行的认证，
+                                # 设备码被刷新，用户永远完不成授权、令牌无法落盘。
+                                # （Created/Disconnected=空闲，可安全发起连接）
+                                busy = status_now.get("client_status") in (
+                                    "Connecting", "Authenticating", "Configuring", "Reconnecting",
+                                ) or self.msa.get("state") == "pending"
+                                if busy:
                                     self._session_down_count = 0
-                                    logger.info("检测到会话断开，自动重新连接服务器")
-                                    server = self._server_connect_target()
-                                    result = await self.bridge.connect(server)
-                                    routing = (result or {}).get("result") or {}
-                                    if routing.get("action") != "CommandExecuted":
-                                        logger.warning(
-                                            f"自动重连未执行（{routing.get('action')} {routing.get('status') or ''}）"
-                                        )
+                                    logger.debug(
+                                        f"MCC 正在连接/认证（client_status="
+                                        f"{status_now.get('client_status')}, msa={self.msa.get('state')}），"
+                                        "等待其完成，不重复发起连接"
+                                    )
+                                else:
+                                    self._session_down_count = getattr(self, "_session_down_count", 0) + 1
+                                    if self._session_down_count >= 3:
+                                        self._session_down_count = 0
+                                        logger.info("检测到会话断开，自动重新连接服务器")
+                                        server = self._server_connect_target()
+                                        result = await self.bridge.connect(server)
+                                        routing = (result or {}).get("result") or {}
+                                        if routing.get("action") != "CommandExecuted":
+                                            logger.warning(
+                                                f"自动重连未执行（{routing.get('action')} {routing.get('status') or ''}）"
+                                            )
                             else:
                                 self._session_down_count = 0
                         except Exception:
@@ -869,12 +885,16 @@ class MCBotPlugin(Star):
     @mc.command("connect")
     async def mc_connect(self, event: AstrMessageEvent, server: str = ""):
         """连接服务器：/mc connect [服务器名或host:port]，留空用/reco重连"""
+        server = server.strip()
+        # 与配置地址一致时套用版本直连目标，让「MC 版本」配置对手动连接生效
+        if server and server == str(self.config.get("mc_server_address") or "").strip():
+            server = self._server_connect_target()
         result, err = await self._bridge_call(self.bridge.connect(server))
         if err:
-            yield event.plain_result(f"❌ {err}")
+            yield event.plain_result(f"❌ {self._version_ping_hint(err)}")
             return
         msg = result.get("message") or f"已发起连接 {server or '(上次服务器)'}"
-        yield event.plain_result(f"🔌 {msg}")
+        yield event.plain_result(f"🔌 {self._version_ping_hint(msg)}")
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @mc.command("disconnect")
@@ -1349,6 +1369,10 @@ class MCBotPlugin(Star):
     async def api_connect(self):
         payload = await request.json(default={})
         server = str(payload.get("server") or "").strip()
+        # 手输目标与配置的服务器地址一致时，套用版本直连目标（servers.toml 条目），
+        # 让「MC 版本」配置对手动连接同样生效
+        if server and server == str(self.config.get("mc_server_address") or "").strip():
+            server = self._server_connect_target()
         try:
             data = await self.bridge.connect(server)
             result = data or {}

@@ -899,7 +899,8 @@ function renderMsa(msa, accountKind, username) {
     $("msa-hint").textContent =
       "等待授权完成… 授权成功后令牌将以角色名 " +
       (username || "AstrBot") +
-      " 自动缓存，之后免登录。设备码 15 分钟内有效。";
+      " 自动缓存，之后免登录。设备码 15 分钟内有效。" +
+      "注意：等待期间请勿重复点「连接」或「应用并重启 MCC」，否则本次授权会被取消、设备码刷新，令牌无法保存。";
   } else if (state === "ok") {
     banner.hidden = true;
     ok.hidden = false;
