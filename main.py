@@ -205,6 +205,7 @@ class MCBotPlugin(Star):
         # 微软正版设备码状态: idle -> pending(展示设备码) -> ok(已缓存令牌)
         self.msa: dict = {"state": "idle", "url": None, "code": None, "updated_at": None}
         self._msa_pushed_code: str | None = None  # 已推送过的设备码（防同码重复推送）
+        self._ver_hint_last = 0.0  # 版本探测失败提示的限频时间戳
         self._msa_success_pushed = False  # 授权成功通知只需发一次
         # 聊天关键词监控（WebUI 可热增删，存插件数据目录，见 ChatKeywordStore）
         self.keyword_store = ChatKeywordStore(Path(get_astrbot_plugin_data_path()) / PLUGIN_NAME)
@@ -247,7 +248,7 @@ class MCBotPlugin(Star):
                         await self.process_mgr.restart()
                         asyncio.create_task(self._kick_bridge_after_mcc_start())
                         if self._should_auto_connect():
-                            server = str(self.config.get("mc_server_address") or "").strip()
+                            server = self._server_connect_target()
                             if server:
                                 asyncio.create_task(self._auto_connect_when_ready(server))
                     elif not self.bridge.ws_connected:
@@ -282,7 +283,7 @@ class MCBotPlugin(Star):
                                 if self._session_down_count >= 3:
                                     self._session_down_count = 0
                                     logger.info("检测到会话断开，自动重新连接服务器")
-                                    server = str(self.config.get("mc_server_address") or "").strip()
+                                    server = self._server_connect_target()
                                     result = await self.bridge.connect(server)
                                     routing = (result or {}).get("result") or {}
                                     if routing.get("action") != "CommandExecuted":
@@ -328,6 +329,8 @@ class MCBotPlugin(Star):
             )
         self._setup.username = str(self.config.get("mc_username") or "AstrBot").strip() or "AstrBot"
         self._setup.download_url = str(self.config.get("mcc_download_url") or "").strip()
+        self._setup.server_address = str(self.config.get("mc_server_address") or "").strip()
+        self._setup.server_version = str(self.config.get("mc_version") or "auto").strip() or "auto"
         self._setup.account_kind = (
             "microsoft" if str(self.config.get("account_kind") or "offline") == "microsoft" else "offline"
         )
@@ -336,6 +339,29 @@ class MCBotPlugin(Star):
     def _install_running(self) -> bool:
         return self._install_task is not None and not self._install_task.done()
 
+    def _server_connect_target(self) -> str:
+        """配置驱动的连接目标。
+
+        填了具体版本（mc_version != auto）时连接 servers.toml 的 "auto" 条目
+        （其 Version 字段会写为该版本，MCC 跳过状态探测直接握手——部分服务器
+        拒绝 status ping，探测会失败）；否则保持 host:port 原样（ping 自动探测）。
+        """
+        version = str(self.config.get("mc_version") or "auto").strip() or "auto"
+        if version.casefold() != "auto":
+            return "auto"
+        return str(self.config.get("mc_server_address") or "").strip()
+
+    @staticmethod
+    def _version_ping_hint(message: str) -> str:
+        """连接结果疑似"服务器拒绝版本探测"时追加可操作的修复提示。"""
+        if "Could not determine the server version" in message:
+            return (
+                message
+                + "（提示：该服务器拒绝了 MCC 的版本探测。请在插件配置「MC 版本」填写"
+                "该服务器的具体版本（如 1.21.1）后重试；版本号可在服务器列表或其群里查到）"
+            )
+        return message
+
     def _wire_process_mgr(self, mgr: MCCProcessManager) -> None:
         """挂接 MCC 控制台行回调（process_mgr 可能在自动安装后被替换）。"""
         mgr.add_line_hook(self._on_mcc_line)
@@ -343,7 +369,7 @@ class MCBotPlugin(Star):
     def _should_auto_connect(self) -> bool:
         """是否应自动发起连接。微软正版模式下只要配了服务器地址就连接——
         连接过程会触发设备码授权，这是正版登录的必经步骤。"""
-        server = str(self.config.get("mc_server_address") or "").strip()
+        server = self._server_connect_target()
         if not server:
             return False
         if str(self.config.get("account_kind") or "offline") == "microsoft":
@@ -374,6 +400,15 @@ class MCBotPlugin(Star):
             )
             self._push_msa_credentials(match.group(1), match.group(2))
             return
+        # 服务器拒绝版本探测（status ping 被对端断开）：给出可操作的修复提示（限频）。
+        if "Could not determine the server version" in clean:
+            if now - getattr(self, "_ver_hint_last", 0.0) > 60_000:
+                self._ver_hint_last = now
+                logger.warning(
+                    "检测到服务器拒绝 MCC 版本探测（连接时 status ping 被对端断开）。"
+                    "修复：在插件配置「MC 版本」填写该服务器的具体版本（如 1.21.1）并保存，"
+                    "插件会让 MCC 按指定版本直接握手、跳过探测。"
+                )
         # 授权过程/失败的可见行：包含微软登录关键词的行都记录，便于用户排查。
         if MS_AUTH_LINE_RE.search(clean) and len(clean) <= 400:
             state = self.msa.get("state")
@@ -571,7 +606,7 @@ class MCBotPlugin(Star):
             )
         )
 
-        server = str(self.config.get("mc_server_address") or "").strip()
+        server = self._server_connect_target()
         if self._should_auto_connect():
             asyncio.create_task(self._auto_connect_when_ready(server))
 
@@ -634,7 +669,7 @@ class MCBotPlugin(Star):
             await self.bridge.connect(server)
             logger.info(f"MCC 已自动连接服务器: {server}")
         except BridgeError as exc:
-            logger.warning(f"MCC 自动连接服务器失败: {exc}")
+            logger.warning(f"MCC 自动连接服务器失败: {self._version_ping_hint(str(exc))}")
 
     async def terminate(self):
         self._started = False
@@ -1316,9 +1351,13 @@ class MCBotPlugin(Star):
         server = str(payload.get("server") or "").strip()
         try:
             data = await self.bridge.connect(server)
+            result = data or {}
+            message = result.get("message")
+            if message:
+                result["message"] = self._version_ping_hint(str(message))
             return json_response({"ok": True, "result": data})
         except BridgeError as exc:
-            return error_response(str(exc), status_code=502)
+            return error_response(self._version_ping_hint(str(exc)), status_code=502)
 
     async def api_disconnect(self):
         try:
@@ -1476,7 +1515,7 @@ class MCBotPlugin(Star):
             await self.process_mgr.restart()
             restarted = True
             if self._should_auto_connect():
-                server = str(self.config.get("mc_server_address") or "").strip()
+                server = self._server_connect_target()
                 if server:
                     asyncio.create_task(self._auto_connect_when_ready(server))
         return json_response(
@@ -1524,7 +1563,7 @@ class MCBotPlugin(Star):
                 message = "MCC 未由插件托管，重启 MCC 后生效"
         # 微软正版：应用后立即发起一次连接以弹出设备码（不依赖 auto_connect 配置）。
         if kind == "microsoft" or self._should_auto_connect():
-            server = str(self.config.get("mc_server_address") or "").strip()
+            server = self._server_connect_target()
             if server:
                 asyncio.create_task(self._auto_connect_when_ready(server))
         return json_response({"ok": True, "kind": kind, "username": username, "restarted": restarted, "message": message})

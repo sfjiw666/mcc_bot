@@ -41,6 +41,12 @@
     "default": "",
     "hint": "格式 host:port 或已保存的服务器名，例如 127.0.0.1:25565"
   },
+  "mc_version": {
+    "description": "MC 版本（可选）",
+    "type": "string",
+    "default": "auto",
+    "hint": "留空或 auto=连接时自动探测；部分服务器拒绝版本探测（报 Could not determine the server version / status ping failed）时填具体版本如 1.21.1，MCC 将按指定版本直接握手跳过探测"
+  },
   "mcc_download_url": {
     "description": "MCC 下载直链（可选）",
     "type": "string",

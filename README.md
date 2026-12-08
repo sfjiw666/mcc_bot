@@ -121,6 +121,7 @@ AstrBot WebUI ──► 插件详情页 → 「MC 控制台」视图
 | 登录方式 | 离线模式 / 微软正版（设备码授权，令牌自动缓存） |
 | MC 角色名 / 账号名 | 离线=游戏内名字；正版=令牌缓存标识（保持固定） |
 | 桥接地址/端口/Token | 对应 mcc_remote_bridge 的 BindHost/Port/AuthToken |
+| MC 版本 | 留空/auto=自动探测；服务器拒绝版本探测（报 Could not determine the server version / status ping failed）时填具体版本如 1.21.1 |
 | 托管 MCC 进程 | 开启后插件负责 MCC 进程的启动/停止/重启/崩溃监控 |
 | MCC 可执行文件/配置目录 | 托管模式必填 |
 | 推送会话 | 游戏事件要推送到的群聊/私聊（也可 /mc bind 快速添加） |

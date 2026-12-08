@@ -105,6 +105,8 @@ class MCCAutoSetup:
         self.download_url = (download_url or "").strip()
         self.bundled_bridge_dir = Path(bundled_bridge_dir) if bundled_bridge_dir else None
         self.account_kind = "microsoft" if account_kind == "microsoft" else "offline"
+        self.server_address = ""
+        self.server_version = "auto"
         self._exe: Path | None = None
 
         self.mcc_dir = self.root / "Mcc"
@@ -386,20 +388,24 @@ class MCCAutoSetup:
         return f"{num_bytes / (1024 * 1024):.1f} MB"
 
     def _write_configs(self) -> None:
-        host, port = "localhost", 25565
+        host, port = self._parse_server_address()
+        version = (self.server_version or "auto").strip() or "auto"
         servers_file = self.config_dir / "servers.toml"
-        if not servers_file.exists():
-            servers_file.write_text(
-                "Active = \"auto\"\n"
-                "\n"
-                "[[Server]]\n"
-                "Name = \"auto\"\n"
-                f"Host = \"{host}\"\n"
-                f"Port = {port}\n"
-                "Version = \"auto\"\n"
-                "Kind = \"normal\"\n",
-                encoding="utf-8",
-            )
+        # servers.toml 与 accounts.toml 同为插件拥有的生成配置：每次按最新
+        # 地址/版本重写。Version 指定具体版本可跳过状态探测——部分服务器
+        # （带反机器人/防火墙防护）会拒绝 ping，导致 "Could not determine
+        # the server version (status ping failed)" 而无法连接。
+        servers_file.write_text(
+            "Active = \"auto\"\n"
+            "\n"
+            "[[Server]]\n"
+            "Name = \"auto\"\n"
+            f"Host = \"{host}\"\n"
+            f"Port = {port}\n"
+            f"Version = \"{version}\"\n"
+            "Kind = \"normal\"\n",
+            encoding="utf-8",
+        )
 
         # 账号配置始终跟随插件配置（登录方式/角色名在 WebUI 可改）。
         self.write_account_config()
@@ -424,6 +430,21 @@ class MCCAutoSetup:
             )
         self.mark_step("config", "done", str(self.config_dir))
         self.log.info(f"MCC auto-setup: 配置已生成于 {self.config_dir}")
+
+    def _parse_server_address(self) -> tuple[str, int]:
+        """把插件配置的服务器地址解析成 (host, port)，空/非法时回退 localhost:25565。"""
+        raw = (self.server_address or "").strip()
+        if not raw:
+            return "localhost", 25565
+        # 支持 "host:port"、"[ipv6]:port"、裸 host（端口默认 25565）
+        if raw.startswith("[") and "]" in raw:
+            host, _, rest = raw[1:].partition("]")
+            port_part = rest.lstrip(":")
+            port = int(port_part) if port_part.isdigit() else 25565
+            return host or "localhost", port
+        host, _, port_part = raw.partition(":")
+        port = int(port_part) if port_part.isdigit() else 25565
+        return host.strip() or "localhost", port
 
     def write_account_config(self) -> None:
         """(Re)write accounts.toml with the configured login kind + username.
