@@ -87,7 +87,10 @@ function renderStatus(data) {
   if (!sessionOn) {
     $("offline-hint").style.display = "";
     $("status-body").style.display = "none";
-    if (st.disconnect_reason) {
+    if (data.manual_disconnected) {
+      $("offline-hint").querySelector(".v").textContent =
+        "已手动断开服务器，自动重连已暂停。点「连接」可恢复。";
+    } else if (st.disconnect_reason) {
       $("offline-hint").querySelector(".v").textContent = `未连接。上次断开原因: ${st.disconnect_reason}`;
     } else {
       $("offline-hint").querySelector(".v").textContent =
@@ -317,7 +320,7 @@ function bindUi() {
   });
   bindAction("btn-disconnect", async () => {
     await apiPost("disconnect");
-    toast("已断开连接", "ok");
+    toast("已断开连接（自动重连已暂停）", "ok");
   });
   bindAction("btn-respawn", async () => {
     await apiPost("action", { action: "respawn" });

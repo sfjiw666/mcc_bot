@@ -65,7 +65,7 @@ AstrBot WebUI ──► 插件详情页 → 「MC 控制台」视图
 | `/mc kwadd <关键词>` / `kwdel <关键词>` | 添加/删除聊天监控关键词 | 管理员 |
 | `/mc bridge` | 桥接连接诊断 | 所有人 |
 | `/mc cmd <命令>` | 以机器人身份执行服务器命令 | 管理员 |
-| `/mc connect [服务器]` / `disconnect` | 连接/断开 | 管理员 |
+| `/mc connect [服务器]` / `disconnect` | 连接/断开（主动断开后自动重连暂停，再次连接或重启 MCC 恢复） | 管理员 |
 | `/mc host <命令>` | 执行 MCC 本体命令（带输出回显） | 管理员 |
 | `/mc start` / `stop` | 启动/停止 MCC 进程（托管模式） | 管理员 |
 

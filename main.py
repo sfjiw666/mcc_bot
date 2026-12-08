@@ -206,6 +206,7 @@ class MCBotPlugin(Star):
         self.msa: dict = {"state": "idle", "url": None, "code": None, "updated_at": None}
         self._msa_pushed_code: str | None = None  # 已推送过的设备码（防同码重复推送）
         self._ver_hint_last = 0.0  # 版本探测失败提示的限频时间戳
+        self._manual_disconnect = False  # 用户主动断开：抑制自动重连，直到再次发起连接
         self._msa_success_pushed = False  # 授权成功通知只需发一次
         # 聊天关键词监控（WebUI 可热增删，存插件数据目录，见 ChatKeywordStore）
         self.keyword_store = ChatKeywordStore(Path(get_astrbot_plugin_data_path()) / PLUGIN_NAME)
@@ -280,14 +281,17 @@ class MCBotPlugin(Star):
                             await self.bridge.probe(timeout=2.0)
                             status_now = self.bridge.cached_status() or {}
                             if not status_now.get("connected"):
+                                # 用户主动断开：不自动重连，等用户再次发起连接
+                                if self._manual_disconnect:
+                                    self._session_down_count = 0
+                                    logger.debug("用户主动断开会话，跳过自动重连")
                                 # 正在等待微软授权 / MCC 连接流程进行中时绝不发新连接：
                                 # 每一次新的 connect 都会取消 MCC 正在进行的认证，
                                 # 设备码被刷新，用户永远完不成授权、令牌无法落盘。
                                 # （Created/Disconnected=空闲，可安全发起连接）
-                                busy = status_now.get("client_status") in (
+                                elif status_now.get("client_status") in (
                                     "Connecting", "Authenticating", "Configuring", "Reconnecting",
-                                ) or self.msa.get("state") == "pending"
-                                if busy:
+                                ) or self.msa.get("state") == "pending":
                                     self._session_down_count = 0
                                     logger.debug(
                                         f"MCC 正在连接/认证（client_status="
@@ -566,6 +570,7 @@ class MCBotPlugin(Star):
         result = await self.process_mgr.start()
         if result.get("ok"):
             self._expect_mcc = True
+            self._manual_disconnect = False  # 进程重新拉起后恢复自动连接
             logger.info(f"MCC 进程已由插件启动 (pid {result.get('pid')})")
             asyncio.create_task(self._kick_bridge_after_mcc_start())
         else:
@@ -672,6 +677,7 @@ class MCBotPlugin(Star):
 
     async def _auto_connect_when_ready(self, server: str) -> None:
         """等桥接就绪后发起一次连接（会话级重试由看门狗的自动重连负责）。"""
+        self._manual_disconnect = False  # 显式连接请求解除「手动断开」抑制
         for _ in range(120):
             try:
                 await self.bridge.probe(timeout=2.0)
@@ -889,6 +895,7 @@ class MCBotPlugin(Star):
         # 与配置地址一致时套用版本直连目标，让「MC 版本」配置对手动连接生效
         if server and server == str(self.config.get("mc_server_address") or "").strip():
             server = self._server_connect_target()
+        self._manual_disconnect = False
         result, err = await self._bridge_call(self.bridge.connect(server))
         if err:
             yield event.plain_result(f"❌ {self._version_ping_hint(err)}")
@@ -904,7 +911,8 @@ class MCBotPlugin(Star):
         if err:
             yield event.plain_result(f"❌ {err}")
             return
-        yield event.plain_result("🔌 已断开连接")
+        self._manual_disconnect = True
+        yield event.plain_result("🔌 已断开连接（自动重连已暂停，/mc connect 可恢复）")
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @mc.command("host")
@@ -1303,6 +1311,7 @@ class MCBotPlugin(Star):
                     "started_at": self.process_mgr.started_at,
                 },
                 "push_sessions": list(self.config.get("push_umos") or []),
+                "manual_disconnected": self._manual_disconnect,
             }
         )
 
@@ -1373,6 +1382,7 @@ class MCBotPlugin(Star):
         # 让「MC 版本」配置对手动连接同样生效
         if server and server == str(self.config.get("mc_server_address") or "").strip():
             server = self._server_connect_target()
+        self._manual_disconnect = False
         try:
             data = await self.bridge.connect(server)
             result = data or {}
@@ -1386,7 +1396,8 @@ class MCBotPlugin(Star):
     async def api_disconnect(self):
         try:
             await self.bridge.disconnect()
-            return json_response({"ok": True})
+            self._manual_disconnect = True
+            return json_response({"ok": True, "manual_disconnected": True})
         except BridgeError as exc:
             return error_response(str(exc), status_code=502)
 
@@ -1459,6 +1470,7 @@ class MCBotPlugin(Star):
                 self._expect_mcc = True
                 result = await self.process_mgr.start()
                 if result.get("ok"):
+                    self._manual_disconnect = False  # 进程重新拉起后恢复自动连接
                     asyncio.create_task(self._kick_bridge_after_mcc_start())
                 return json_response(result)
             if external_alive:
@@ -1472,6 +1484,7 @@ class MCBotPlugin(Star):
                     return json_response({"ok": True, "pid": None, "message": "外部 MCC 已退出，正在自动下载并启动"})
                 result = await self.process_mgr.start()
                 if result.get("ok"):
+                    self._manual_disconnect = False  # 进程重新拉起后恢复自动连接
                     asyncio.create_task(self._kick_bridge_after_mcc_start())
                 return json_response(result)
             return json_response({"ok": False, "error": "MCC 未在运行，可直接点启动"})

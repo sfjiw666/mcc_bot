@@ -33,7 +33,7 @@
     "description": "MCC 启动后自动连接服务器",
     "type": "bool",
     "default": true,
-    "hint": "开启后 MCC 启动/掉线会自动连接服务器；微软正版模式下无论开关，只要填了服务器地址就会自动连接以触发设备码授权"
+    "hint": "开启后 MCC 启动/掉线会自动连接服务器；主动断开（控制台「断开」或 /mc disconnect）后自动重连暂停，再次连接或重启 MCC 恢复；微软正版模式下无论开关，只要填了服务器地址就会自动连接以触发设备码授权"
   },
   "mc_server_address": {
     "description": "MC 服务器地址",
